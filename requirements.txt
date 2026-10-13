@@ -1,6 +1,7 @@
 streamlit
 streamlit-antd-components
 pandas
+psycopg2-binary
 pyyaml
 akshare
 tabulate

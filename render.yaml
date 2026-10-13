@@ -12,7 +12,17 @@ services:
         value: "1"
       - key: ENABLE_IN_APP_SCHEDULER
         value: "false"
+      - key: TRADE_DATABASE_URL
+        fromDatabase:
+          name: t-trade-workbench-db
+          property: connectionString
       - key: DEEPSEEK_API_KEY
         sync: false
       - key: PUSHPLUS_TOKEN
         sync: false
+
+databases:
+  - name: t-trade-workbench-db
+    databaseName: t_trade_workbench
+    user: t_trade_workbench
+    plan: free

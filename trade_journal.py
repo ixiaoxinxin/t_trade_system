@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import os
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -14,6 +15,7 @@ from common import normalize_code, safe_float
 
 TRADE_RECORD_FILE = Path("output/trade_records.csv")
 TRADE_DATABASE_FILE = Path("data/dataset/trade_dataset.sqlite3")
+TRADE_DATABASE_URL_ENV = "TRADE_DATABASE_URL"
 
 TRADE_RECORD_COLUMNS = [
     "记录ID",
@@ -69,6 +71,28 @@ DB_TO_CN_COLUMNS = {
 
 CN_TO_DB_COLUMNS = {value: key for key, value in DB_TO_CN_COLUMNS.items()}
 
+TRADE_RECORD_DB_COLUMNS = list(DB_TO_CN_COLUMNS)
+
+
+def trade_database_url() -> str:
+    return os.getenv(TRADE_DATABASE_URL_ENV, "").strip()
+
+
+def postgres_enabled() -> bool:
+    return bool(trade_database_url())
+
+
+def connect_postgres():
+    try:
+        import psycopg2
+    except ImportError as exc:
+        raise RuntimeError("已配置交易数据库，但缺少 psycopg2-binary 依赖") from exc
+
+    try:
+        return psycopg2.connect(trade_database_url(), connect_timeout=10)
+    except Exception as exc:
+        raise RuntimeError("交易记录持久化数据库连接失败，请检查 TRADE_DATABASE_URL") from exc
+
 
 def normalize_optional_code(code: Any) -> str:
     text = str(code).strip()
@@ -93,7 +117,7 @@ def calculate_sell_stamp_tax(amount: float) -> float:
     return round(amount * SELL_STAMP_TAX_RATE, 2)
 
 
-def ensure_trade_record_table() -> None:
+def ensure_sqlite_trade_record_table() -> None:
     TRADE_DATABASE_FILE.parent.mkdir(parents=True, exist_ok=True)
 
     with sqlite3.connect(TRADE_DATABASE_FILE) as conn:
@@ -129,6 +153,44 @@ def ensure_trade_record_table() -> None:
         conn.commit()
 
 
+def ensure_postgres_trade_record_table() -> None:
+    with connect_postgres() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS trade_records (
+                    record_id TEXT PRIMARY KEY,
+                    recorded_at TEXT,
+                    trade_date TEXT,
+                    trade_type TEXT,
+                    stock_code TEXT,
+                    stock_name TEXT,
+                    direction TEXT,
+                    buy_price DOUBLE PRECISION,
+                    sell_price DOUBLE PRECISION,
+                    quantity INTEGER,
+                    buy_commission DOUBLE PRECISION,
+                    sell_commission DOUBLE PRECISION,
+                    sell_stamp_tax DOUBLE PRECISION,
+                    total_commission DOUBLE PRECISION,
+                    net_profit DOUBLE PRECISION,
+                    return_rate DOUBLE PRECISION,
+                    closed_status TEXT,
+                    strategy_source TEXT,
+                    followed_plan TEXT,
+                    note TEXT
+                )
+            """)
+        conn.commit()
+
+
+def ensure_trade_record_table() -> None:
+    if postgres_enabled():
+        ensure_postgres_trade_record_table()
+        return
+
+    ensure_sqlite_trade_record_table()
+
+
 def default_sqlite_enabled(path: Path) -> bool:
     return Path(path) == TRADE_RECORD_FILE
 
@@ -154,6 +216,31 @@ def load_trade_records_from_sqlite() -> pd.DataFrame:
     df["股票代码"] = df["股票代码"].apply(normalize_optional_code)
 
     return df[TRADE_RECORD_COLUMNS].copy()
+
+
+def normalize_trade_record_frame(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return pd.DataFrame(columns=TRADE_RECORD_COLUMNS)
+
+    normalized = df.rename(columns=DB_TO_CN_COLUMNS).copy()
+    for col in TRADE_RECORD_COLUMNS:
+        if col not in normalized.columns:
+            normalized[col] = ""
+    normalized["股票代码"] = normalized["股票代码"].apply(normalize_optional_code)
+    return normalized[TRADE_RECORD_COLUMNS].copy()
+
+
+def load_trade_records_from_postgres() -> pd.DataFrame:
+    ensure_postgres_trade_record_table()
+    with connect_postgres() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                f"SELECT {', '.join(TRADE_RECORD_DB_COLUMNS)} "
+                "FROM trade_records ORDER BY recorded_at DESC"
+            )
+            rows = cursor.fetchall()
+
+    return normalize_trade_record_frame(pd.DataFrame(rows, columns=TRADE_RECORD_DB_COLUMNS))
 
 
 def write_trade_records_backup(df: pd.DataFrame, path: Path = TRADE_RECORD_FILE) -> None:
@@ -206,6 +293,50 @@ def append_trade_record_to_sqlite(record: dict) -> pd.DataFrame:
         conn.commit()
 
     return load_trade_records_from_sqlite()
+
+
+def upsert_trade_record_to_postgres(record: dict) -> None:
+    ensure_postgres_trade_record_table()
+    values = [record.get(DB_TO_CN_COLUMNS[column], "") for column in TRADE_RECORD_DB_COLUMNS]
+    placeholders = ", ".join(["%s"] * len(TRADE_RECORD_DB_COLUMNS))
+    updates = ", ".join(
+        f"{column} = EXCLUDED.{column}"
+        for column in TRADE_RECORD_DB_COLUMNS
+        if column != "record_id"
+    )
+
+    with connect_postgres() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                f"INSERT INTO trade_records ({', '.join(TRADE_RECORD_DB_COLUMNS)}) "
+                f"VALUES ({placeholders}) "
+                f"ON CONFLICT (record_id) DO UPDATE SET {updates}",
+                values,
+            )
+        conn.commit()
+
+
+def seed_postgres_from_csv(path: Path = TRADE_RECORD_FILE) -> pd.DataFrame:
+    if not path.exists() or path.stat().st_size == 0:
+        return pd.DataFrame(columns=TRADE_RECORD_COLUMNS)
+
+    try:
+        backup_df = pd.read_csv(path, dtype={"股票代码": str})
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame(columns=TRADE_RECORD_COLUMNS)
+
+    backup_df = normalize_trade_record_frame(backup_df)
+    for record in backup_df.to_dict("records"):
+        upsert_trade_record_to_postgres(record)
+    return load_trade_records_from_postgres()
+
+
+def append_trade_record_to_persistent_store(record: dict) -> pd.DataFrame:
+    if postgres_enabled():
+        upsert_trade_record_to_postgres(record)
+        return load_trade_records_from_postgres()
+
+    return append_trade_record_to_sqlite(record)
 
 
 def calculate_net_profit(
@@ -322,6 +453,12 @@ def build_trade_record(
 
 def load_trade_records(path: Path = TRADE_RECORD_FILE) -> pd.DataFrame:
     if default_sqlite_enabled(path):
+        if postgres_enabled():
+            postgres_df = load_trade_records_from_postgres()
+            if postgres_df.empty:
+                postgres_df = seed_postgres_from_csv(path)
+            return postgres_df
+
         sqlite_df = load_trade_records_from_sqlite()
 
         if not sqlite_df.empty:
@@ -343,7 +480,7 @@ def load_trade_records(path: Path = TRADE_RECORD_FILE) -> pd.DataFrame:
 
 def append_trade_record(record: dict, path: Path = TRADE_RECORD_FILE) -> pd.DataFrame:
     if default_sqlite_enabled(path):
-        next_df = append_trade_record_to_sqlite(record)
+        next_df = append_trade_record_to_persistent_store(record)
         write_trade_records_backup(next_df, path)
         return next_df
 
@@ -369,7 +506,7 @@ def update_trade_record(record: dict, path: Path = TRADE_RECORD_FILE) -> pd.Data
         raise ValueError("记录ID不能为空")
 
     if default_sqlite_enabled(path):
-        next_df = append_trade_record_to_sqlite(record)
+        next_df = append_trade_record_to_persistent_store(record)
         write_trade_records_backup(next_df, path)
         return next_df
 
