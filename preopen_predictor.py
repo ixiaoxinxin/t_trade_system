@@ -125,27 +125,60 @@ def classify_opening(market_env: str, sector_df: pd.DataFrame, metal_df: pd.Data
     }
 
 
-def fallback_preopen_ds_analysis(row: dict[str, Any], sector_df: pd.DataFrame, metal_df: pd.DataFrame) -> dict[str, str]:
+def fallback_preopen_ds_analysis(
+    row: dict[str, Any],
+    sector_df: pd.DataFrame,
+    metal_df: pd.DataFrame,
+    opening_df: pd.DataFrame | None = None,
+) -> dict[str, str]:
     strategy = str(row.get("今日策略", "先确认"))
     opening_type = str(row.get("开盘定性", "未知"))
     financial_alert = str(row.get("金融拉盘预警", "无"))
+    opening_df = opening_df if opening_df is not None else pd.DataFrame()
+    actionable = opening_df.copy()
+    if not actionable.empty and "状态" in actionable.columns:
+        actionable = actionable[actionable["状态"].astype(str).eq("成功")]
+
+    stock_instruction = "开盘区间数据不足，不新开仓"
+    defense = "若金融预警转为指数假强，或持仓跌破系统支撑位，立即减仓止损"
+    if not actionable.empty:
+        stock = actionable.iloc[0]
+        stock_name = str(stock.get("股票名称", "固定持仓")).strip() or "固定持仓"
+        buy_range = str(stock.get("买进区间", "")).strip()
+        sell_range = str(stock.get("卖出区间", "")).strip()
+        support = str(stock.get("支撑位", "")).strip()
+        stock_instruction = (
+            f"{stock_name}仅在{buy_range or '系统买区'}分两次介入，"
+            f"到{sell_range or '系统卖区'}分批卖出"
+        )
+        defense = f"{stock_name}跌破{support or '系统支撑位'}停止买入并减仓；指数假强时仓位降至三成内"
+
     if strategy == "可进攻":
-        action = "先看强板块承接，符合再小仓试。"
+        action = f"总仓不超六成；{stock_instruction}。"
     elif strategy == "只低吸":
-        action = "只等支撑区低吸，不追开盘冲高。"
+        action = f"总仓不超四成，不追竞价高开；{stock_instruction}。"
     elif strategy == "先防守":
-        action = "先防守，等跌不动再处理持仓。"
+        action = f"总仓先降至三成内；{stock_instruction}。"
     elif strategy == "不做":
-        action = "开盘不新开，先处理风险。"
+        action = "不开新仓；已有持仓跌破各自支撑位即减仓，反弹到卖出区间分批退出。"
     else:
-        action = "先看十五分钟确认，再决定是否动手。"
+        action = f"9:40前不下单；9:40后仅执行：{stock_instruction}。"
+
+    sectors: list[str] = []
+    sector_name_col = "板块名称" if "板块名称" in sector_df.columns else "所属板块"
+    if not sector_df.empty and sector_name_col in sector_df.columns:
+        sectors = [
+            str(value).strip()
+            for value in sector_df[sector_name_col].head(3).tolist()
+            if str(value).strip()
+        ]
     metal_state = ""
     if not metal_df.empty:
         metal_state = str(metal_df.iloc[-1].get("金属模块状态", ""))
     return {
         "DS操作建议": action,
-        "DS重点模块": f"开盘{opening_type}，重点看资金流向和固定持仓。",
-        "DS防守条件": "若指数假强或固定持仓跌破支撑，先减风险。",
+        "DS重点模块": f"优先级：{'、'.join(sectors) or '暂无有效板块数据'}；只跟踪资金净流入且价格未破支撑的对象。",
+        "DS防守条件": defense + "。",
         "DS补充观察": f"金融预警{financial_alert}；金属{metal_state or '暂无'}。",
     }
 
@@ -156,7 +189,7 @@ def build_preopen_ds_analysis(
     metal_df: pd.DataFrame,
     opening_df: pd.DataFrame,
 ) -> tuple[dict[str, str], str]:
-    fallback = fallback_preopen_ds_analysis(row, sector_df, metal_df)
+    fallback = fallback_preopen_ds_analysis(row, sector_df, metal_df, opening_df)
     payload = {
         "任务": "根据开盘前数据给出今天开盘的实盘操作建议",
         "规则结论": row,
@@ -168,20 +201,30 @@ def build_preopen_ds_analysis(
         "金属宏观": compact_records(metal_df, ["金属模块状态", "金银比", "金油比", "金美指", "生成时间"], limit=3),
         "开盘区间": compact_records(
             opening_df,
-            ["股票名称", "股票代码", "支撑位", "压力位", "买进区间", "卖出区间", "集合竞价价", "昨收"],
+            [
+                "股票名称", "股票代码", "状态", "操作", "支撑位", "压力位", "买进区间", "卖出区间",
+                "集合竞价价", "当前价", "昨收", "次日上涨概率", "达到1%概率", "止损概率", "实时行情时间",
+            ],
             limit=8,
         ),
     }
     system_prompt = (
-        "你是A股开盘前辅助决策员。只根据用户提供的数据输出严格JSON，字段为："
+        "你是A股开盘执行计划员，不是行情评论员。只根据用户提供的数据输出严格JSON，且只能包含："
         "DS操作建议、DS重点模块、DS防守条件、DS补充观察。"
-        "每个字段不超过55个中文字符；不要编造行情；不要输出计算过程；必须给出实盘可执行语言。"
+        "DS操作建议必须给出今天先做什么、不做什么、总仓位上限，并最多选择2只输入中存在的股票，"
+        "逐只写明买进区间、卖出区间、跌破哪个支撑位停止或退出；没有有效区间就明确写不下单。"
+        "DS重点模块必须按优先级写出1至3个输入中存在的板块，并给出可跟踪条件，不能只写强势板块。"
+        "DS防守条件必须包含至少2个可核对的触发条件及触发后的动作，例如具体支撑位、金融预警或仓位比例。"
+        "DS补充观察只写数据缺口、冲突或需要等待的时间点。"
+        "禁止单独使用确认、观察、回踩、轻仓、关注、谨慎等空泛词；每个词后必须有价格、对象、时间或动作。"
+        "不得编造输入中没有的股票、板块和价格，不输出分析过程，每个字段控制在120个中文字符以内。"
     )
     return call_ds_analysis(
-        prompt_version="v4.01_preopen_prediction_ds",
+        prompt_version="v5.01_preopen_prediction_actionable_ds",
         system_prompt=system_prompt,
         payload=payload,
         fallback=fallback,
+        max_field_chars=120,
     )
 
 

@@ -67,6 +67,7 @@ def call_ds_analysis(
     payload: dict[str, Any],
     fallback: dict[str, str],
     enabled: bool = True,
+    max_field_chars: int = MAX_FIELD_CHARS,
 ) -> tuple[dict[str, str], str]:
     config = load_config()
     llm_config = config.get("llm_labeling", {})
@@ -99,7 +100,11 @@ def call_ds_analysis(
             )
         ])
         merged = fallback.copy()
-        merged.update({str(key): compact_text(value) for key, value in result.items() if value is not None})
+        merged.update({
+            str(key): compact_text(value, max_chars=max_field_chars)
+            for key, value in result.items()
+            if value is not None
+        })
         return merged, "success"
     except Exception as exc:
         append_usage([
