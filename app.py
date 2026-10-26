@@ -114,7 +114,7 @@ def start_scheduled_refresh_daemon() -> dict[str, str]:
 
 
 def ensure_in_app_scheduler() -> None:
-    enabled = os.getenv("ENABLE_IN_APP_SCHEDULER", "").strip().lower()
+    enabled = os.getenv("ENABLE_IN_APP_SCHEDULER", "true").strip().lower()
     if enabled not in {"1", "true", "yes", "on"}:
         return
     start_scheduled_refresh_daemon()
@@ -278,6 +278,22 @@ def run_main_command_and_refresh(command_name: str) -> None:
                 label=f"{command_name} 执行失败",
                 state="error",
             )
+
+
+def run_main_commands_and_refresh(command_names: list[str], label: str) -> None:
+    with st.status(f"正在执行 {label} ...", expanded=True) as status:
+        for command_name in command_names:
+            st.write(f"正在执行：{command_name}")
+            success, stdout, stderr = run_command(["main.py", command_name])
+            show_script_result(command_name, success, stdout, stderr)
+            if not success:
+                status.update(label=f"{label}失败：{command_name}", state="error")
+                return
+
+        migrate_local_files_to_sqlite()
+        status.update(label=f"{label}完成，正在刷新页面...", state="complete")
+        time.sleep(1)
+        st.rerun()
 
 
 def run_main_command_with_stock_and_refresh(command_name: str, stock_text: str) -> None:
@@ -1141,6 +1157,7 @@ def render_fixed_holding_snapshot(
                     "买点上限",
                     "买点状态",
                     "卖点信号",
+                    "刷新时间",
                     "实时行情时间",
                     "实时状态",
                     "分钟状态",
@@ -2779,7 +2796,10 @@ def render_fixed_holding_panel() -> None:
 
     with holding_col1:
         if st.button("刷新固定持仓行情", key="tab_refresh_holding_market", width="stretch"):
-            run_main_command_and_refresh("holdings-refresh")
+            run_main_commands_and_refresh(
+                ["holdings-refresh", "holdings-signals"],
+                "固定持仓行情与买卖点刷新",
+            )
 
     with holding_col2:
         if st.button("刷新持仓买卖点", key="tab_refresh_holding_signals", width="stretch"):

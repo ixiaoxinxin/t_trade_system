@@ -8,7 +8,7 @@ import json
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -255,6 +255,31 @@ def due_jobs(state: dict[str, Any], now: datetime | None = None) -> list[dict[st
     return sorted(jobs, key=lambda item: item["time"])
 
 
+def recover_interrupted_state(state: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
+    if not state.get("running"):
+        return state
+
+    current = now or datetime.now()
+    try:
+        started = datetime.strptime(str(state.get("last_started_at", "")), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        started = current - timedelta(seconds=COMMAND_TIMEOUT_SECONDS + 1)
+
+    if current - started <= timedelta(seconds=COMMAND_TIMEOUT_SECONDS):
+        return state
+
+    recovered = state.copy()
+    recovered.update({
+        "running": False,
+        "last_finished_at": current.strftime("%Y-%m-%d %H:%M:%S"),
+        "last_success": False,
+        "last_error": "上次刷新任务异常中断，调度器已自动恢复",
+    })
+    write_state(recovered)
+    append_log(f"[{now_text()}] recovered interrupted scheduler state")
+    return recovered
+
+
 def append_log(message: str) -> None:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_file = LOG_DIR / f"scheduled_refresh_{today_text()}.log"
@@ -359,7 +384,7 @@ def run_job(job: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
 
 
 def run_due_jobs(now: datetime | None = None) -> list[dict[str, Any]]:
-    state = read_state()
+    state = recover_interrupted_state(read_state(), now)
     jobs = due_jobs(state, now)
     results = []
 

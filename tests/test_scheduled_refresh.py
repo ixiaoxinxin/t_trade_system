@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import unittest
 from datetime import datetime
+from unittest.mock import patch
 
-from scheduled_refresh import SCHEDULED_JOBS, default_state, due_jobs, job_key
+from scheduled_refresh import SCHEDULED_JOBS, default_state, due_jobs, job_key, recover_interrupted_state
 
 
 class ScheduledRefreshTest(unittest.TestCase):
@@ -47,6 +48,31 @@ class ScheduledRefreshTest(unittest.TestCase):
         saturday = datetime(2026, 8, 29, 15, 30)
 
         self.assertEqual(due_jobs(state, saturday), [])
+
+    @patch("scheduled_refresh.append_log")
+    @patch("scheduled_refresh.write_state")
+    def test_stale_running_state_is_recovered(self, write_state, append_log):
+        state = default_state()
+        state.update({"running": True, "last_started_at": "2026-08-26 09:43:53"})
+
+        recovered = recover_interrupted_state(state, datetime(2026, 10, 26, 9, 25))
+
+        self.assertFalse(recovered["running"])
+        self.assertIn("自动恢复", recovered["last_error"])
+        write_state.assert_called_once()
+        append_log.assert_called_once()
+
+    @patch("scheduled_refresh.append_log")
+    @patch("scheduled_refresh.write_state")
+    def test_recent_running_state_is_kept(self, write_state, append_log):
+        state = default_state()
+        state.update({"running": True, "last_started_at": "2026-10-26 09:20:00"})
+
+        recovered = recover_interrupted_state(state, datetime(2026, 10, 26, 9, 25))
+
+        self.assertTrue(recovered["running"])
+        write_state.assert_not_called()
+        append_log.assert_not_called()
 
 
 if __name__ == "__main__":
