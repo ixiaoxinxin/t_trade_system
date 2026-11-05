@@ -64,10 +64,10 @@ class OpeningLevelsTest(unittest.TestCase):
         self.assertEqual(stats["day_low"], 0.0)
 
     def test_resolve_fixed_holding_name(self):
-        code, name = resolve_stock("华友钴业")
+        code, name = resolve_stock("京东方A")
 
-        self.assertEqual(code, "603799")
-        self.assertEqual(name, "华友钴业")
+        self.assertEqual(code, "000725")
+        self.assertEqual(name, "京东方A")
 
 
 if __name__ == "__main__":
