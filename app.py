@@ -2497,7 +2497,10 @@ def render_t_mode_panel(page_title: str = "做T判断") -> None:
             run_main_command_and_refresh("t-mode")
     with refresh_col2:
         if st.button("刷新支撑压力", key="refresh_t_mode_opening_levels", width="stretch"):
-            run_main_command_and_refresh("opening-levels")
+            run_main_commands_and_refresh(
+                ["opening-levels", "t-mode"],
+                "当日支撑压力与做T模式刷新",
+            )
 
     if t_mode_decision_df.empty:
         st.info("暂无做T模式，请先刷新开盘T区间和持仓买卖点。")
@@ -2515,6 +2518,7 @@ def render_t_mode_panel(page_title: str = "做T判断") -> None:
                     "买入区间",
                     "卖出区间",
                     "风险线",
+                    "区间口径",
                     "触发条件",
                     "一句话理由",
                     "当前价",
@@ -2539,6 +2543,7 @@ def render_t_mode_panel(page_title: str = "做T判断") -> None:
                     "压力位",
                     "买进区间",
                     "卖出区间",
+                    "区间口径",
                     "当前价",
                     "AI辅助",
                     "实时行情时间",

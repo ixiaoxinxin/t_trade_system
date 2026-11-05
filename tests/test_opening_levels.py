@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import unittest
 
-from opening_levels import action_text, build_levels, resolve_stock
+import pandas as pd
+
+from opening_levels import action_text, build_intraday_levels, build_levels, resolve_stock, today_minute_stats
 
 
 class OpeningLevelsTest(unittest.TestCase):
@@ -31,6 +33,35 @@ class OpeningLevelsTest(unittest.TestCase):
 
         self.assertEqual(action_text(19.8, levels), "可低吸")
         self.assertEqual(action_text(21.1, levels), "看卖出")
+
+    def test_intraday_levels_follow_current_day_price(self):
+        levels = build_intraday_levels(
+            current_price=52.0,
+            day_high=53.2,
+            day_low=50.8,
+            recent_high=52.4,
+            recent_low=51.6,
+            minute_vwap=51.9,
+            atr=3.0,
+        )
+
+        self.assertGreater(levels["buy_low"], 50.8)
+        self.assertLessEqual(levels["buy_high"], 52.0)
+        self.assertGreater(levels["sell_low"], 52.0)
+        self.assertLess(levels["buy_high"], levels["sell_low"])
+
+    def test_minute_stats_reject_previous_trading_day(self):
+        minute_df = pd.DataFrame({
+            "datetime": pd.to_datetime(["2026-11-04 14:59:00"]),
+            "close": [51.0],
+            "high": [51.2],
+            "low": [50.8],
+        })
+
+        stats = today_minute_stats(minute_df, "2026-11-05")
+
+        self.assertEqual(stats["minute_rows"], 0)
+        self.assertEqual(stats["day_low"], 0.0)
 
     def test_resolve_fixed_holding_name(self):
         code, name = resolve_stock("华友钴业")

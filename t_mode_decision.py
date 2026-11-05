@@ -215,6 +215,7 @@ def build_t_mode_decisions(
             "买入区间": row.get("买进区间", row.get("买点区间", "")),
             "卖出区间": row.get("卖出区间", ""),
             "风险线": decision["风险线"],
+            "区间口径": first_text(row, ["区间口径"], "历史基准"),
             "触发条件": decision["触发条件"],
             "一句话理由": decision["一句话理由"],
             "当前价": first_float(row, ["当前价", "参考价", "集合竞价价"]),

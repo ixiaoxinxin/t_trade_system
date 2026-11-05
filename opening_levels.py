@@ -133,19 +133,92 @@ def first_minute_open(minute_df: pd.DataFrame) -> float:
     return safe_float(today_df.iloc[0].get("open", today_df.iloc[0].get("close", 0)))
 
 
-def today_minute_stats(minute_df: pd.DataFrame) -> dict[str, Any]:
+def today_minute_stats(minute_df: pd.DataFrame, quote_date: str = "") -> dict[str, Any]:
+    empty = {
+        "morning_high": 0.0,
+        "morning_low": 0.0,
+        "day_high": 0.0,
+        "day_low": 0.0,
+        "recent_high": 0.0,
+        "recent_low": 0.0,
+        "minute_vwap": 0.0,
+        "latest_minute": "",
+        "minute_rows": 0,
+    }
     if minute_df.empty:
-        return {"morning_high": 0.0, "morning_low": 0.0, "latest_minute": "", "minute_rows": 0}
+        return empty
+
+    target_date = pd.to_datetime(quote_date, errors="coerce")
     latest_date = minute_df["datetime"].dt.date.max()
+    if pd.notna(target_date):
+        latest_date = target_date.date()
     today_df = minute_df[minute_df["datetime"].dt.date.eq(latest_date)].copy()
     if today_df.empty:
-        return {"morning_high": 0.0, "morning_low": 0.0, "latest_minute": "", "minute_rows": 0}
+        return empty
+
     first_15 = today_df.head(15)
+    recent = today_df.tail(20)
+    high_col = "high" if "high" in today_df.columns else "close"
+    low_col = "low" if "low" in today_df.columns else "close"
+    minute_vwap = safe_float(today_df["close"].mean())
+    if "volume" in today_df.columns:
+        volume = pd.to_numeric(today_df["volume"], errors="coerce").fillna(0)
+        if volume.sum() > 0:
+            minute_vwap = safe_float((today_df["close"] * volume).sum() / volume.sum())
+
     return {
-        "morning_high": safe_float(first_15["high"].max() if "high" in first_15.columns else first_15["close"].max()),
-        "morning_low": safe_float(first_15["low"].min() if "low" in first_15.columns else first_15["close"].min()),
+        "morning_high": safe_float(first_15[high_col].max()),
+        "morning_low": safe_float(first_15[low_col].min()),
+        "day_high": safe_float(today_df[high_col].max()),
+        "day_low": safe_float(today_df[low_col].min()),
+        "recent_high": safe_float(recent[high_col].max()),
+        "recent_low": safe_float(recent[low_col].min()),
+        "minute_vwap": minute_vwap,
         "latest_minute": str(today_df["datetime"].max()),
         "minute_rows": len(today_df),
+    }
+
+
+def build_intraday_levels(
+    *,
+    current_price: float,
+    day_high: float,
+    day_low: float,
+    recent_high: float,
+    recent_low: float,
+    minute_vwap: float,
+    atr: float = 0.0,
+) -> dict[str, float]:
+    if current_price <= 0 or day_high <= 0 or day_low <= 0:
+        return {key: 0.0 for key in ["support", "pressure", "buy_low", "buy_high", "sell_low", "sell_high"]}
+
+    intraday_range = max(day_high - day_low, current_price * 0.006, atr * 0.18)
+    support_candidates = [
+        value for value in [day_low, recent_low, minute_vwap * 0.997]
+        if 0 < value <= current_price
+    ]
+    support = max(day_low, max(support_candidates) if support_candidates else current_price * 0.994)
+    support = min(support, current_price * 0.999)
+
+    pressure_candidates = [
+        value for value in [day_high, recent_high, minute_vwap * 1.003]
+        if value >= current_price
+    ]
+    pressure = min(pressure_candidates) if pressure_candidates else current_price + intraday_range * 0.35
+    pressure = max(pressure, current_price * 1.003)
+
+    buy_low = max(day_low, support - intraday_range * 0.06)
+    buy_high = min(current_price * 0.999, support + intraday_range * 0.12)
+    sell_low = max(current_price * 1.003, pressure - intraday_range * 0.10)
+    sell_high = max(pressure + intraday_range * 0.08, sell_low + intraday_range * 0.12)
+
+    return {
+        "support": round(support, 3),
+        "pressure": round(pressure, 3),
+        "buy_low": round(min(buy_low, buy_high), 3),
+        "buy_high": round(max(buy_low, buy_high), 3),
+        "sell_low": round(min(sell_low, sell_high), 3),
+        "sell_high": round(max(sell_low, sell_high), 3),
     }
 
 
@@ -412,16 +485,32 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
         auction_price = safe_float(quote.get("今开", 0)) or first_minute_open(minute_df)
         current_price = safe_float(quote.get("最新价", 0)) or auction_price
         atr = calculate_atr(daily_df)
-        levels = build_levels(
-            previous_close=prev_close,
-            previous_high=prev_high,
-            previous_low=prev_low,
-            auction_price=auction_price,
-            current_price=current_price,
-            atr=atr,
-            personal_avg_return_pct=safe_float(trade["avg_return_pct"]),
-        )
-        minute_stats = today_minute_stats(minute_df)
+        minute_stats = today_minute_stats(minute_df, quote_date)
+        if minute_stats["minute_rows"] >= 3 and current_price > 0:
+            levels = build_intraday_levels(
+                current_price=current_price,
+                day_high=max(safe_float(quote.get("最高", 0)), minute_stats["day_high"]),
+                day_low=min(
+                    value for value in [safe_float(quote.get("最低", 0)), minute_stats["day_low"]]
+                    if value > 0
+                ),
+                recent_high=minute_stats["recent_high"],
+                recent_low=minute_stats["recent_low"],
+                minute_vwap=minute_stats["minute_vwap"],
+                atr=atr,
+            )
+            level_basis = "当日分钟线动态"
+        else:
+            levels = build_levels(
+                previous_close=prev_close,
+                previous_high=prev_high,
+                previous_low=prev_low,
+                auction_price=auction_price,
+                current_price=current_price,
+                atr=atr,
+                personal_avg_return_pct=safe_float(trade["avg_return_pct"]),
+            )
+            level_basis = "前一日基准（当日分钟数据不足）"
         row = {
             "刷新时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "股票代码": code,
@@ -438,6 +527,7 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             "集合竞价价": round(auction_price, 3) if auction_price else "",
             "当前价": round(current_price, 3) if current_price else "",
             "实时行情时间": " ".join(part for part in [quote_date, str(quote.get("行情时间", "")).strip()] if part),
+            "区间口径": level_basis,
             "ATR": round(atr, 3) if atr else "",
             "前15分钟高": round(minute_stats["morning_high"], 3) if minute_stats["morning_high"] else "",
             "前15分钟低": round(minute_stats["morning_low"], 3) if minute_stats["morning_low"] else "",
