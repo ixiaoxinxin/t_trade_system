@@ -2475,6 +2475,61 @@ def render_opening_levels_panel() -> None:
             st.markdown(opening_levels_md)
 
 
+def render_t_holding_cards(decision_df: pd.DataFrame, levels_df: pd.DataFrame) -> None:
+    """完整展示固定持仓操作信息，避免宽表横向滚动。"""
+
+    def latest_row(df: pd.DataFrame, code: str) -> dict:
+        if df.empty or "股票代码" not in df.columns:
+            return {}
+        work = df.copy()
+        work["股票代码"] = work["股票代码"].apply(normalize_code)
+        matched = work[work["股票代码"].eq(code)]
+        if matched.empty:
+            return {}
+        for sort_col in ["刷新时间", "实时行情时间"]:
+            if sort_col in matched.columns:
+                matched = matched.sort_values(sort_col)
+        return matched.iloc[-1].to_dict()
+
+    def value(row: dict, *columns: str, default: str = "-") -> str:
+        for column in columns:
+            current = row.get(column, "")
+            if pd.notna(current) and str(current).strip() not in {"", "nan", "None"}:
+                return str(current)
+        return default
+
+    st.subheader("固定持仓当日T计划")
+    st.caption("区间只使用当日实时行情计算；历史数据仅用于估计波动宽度。价格均按可挂单的两位小数展示。")
+    holding_items = list(fixed_holding_name_map().items())
+    for start in range(0, len(holding_items), 2):
+        columns = st.columns(2)
+        for column, (code, configured_name) in zip(columns, holding_items[start:start + 2]):
+            decision = latest_row(decision_df, code)
+            levels = latest_row(levels_df, code)
+            name = value(decision, "股票名称", default=value(levels, "股票名称", default=configured_name))
+            mode = value(decision, "推荐模式", default="待刷新")
+            strength = value(decision, "推荐强度", default="-")
+            current_price = value(decision, "当前价", default=value(levels, "当前价"))
+            buy_range = value(decision, "买入区间", default=value(levels, "买进区间"))
+            sell_range = value(decision, "卖出区间", default=value(levels, "卖出区间"))
+            risk_line = value(decision, "风险线", default=value(levels, "支撑位"))
+            trigger = value(decision, "触发条件", "模式短句", default=value(levels, "AI辅助", default="请刷新当日行情"))
+            basis = value(decision, "区间口径", default=value(levels, "区间口径", default="等待当日行情"))
+            quote_time = value(levels, "实时行情时间", default=value(decision, "刷新时间"))
+
+            with column:
+                with st.container(border=True):
+                    st.markdown(f"#### {name} · {code}")
+                    metric1, metric2, metric3 = st.columns(3)
+                    metric1.metric("当前价", current_price)
+                    metric2.metric("做T模式", mode)
+                    metric3.metric("强度", strength)
+                    st.markdown(f"**买入区间：** {buy_range}　　**卖出区间：** {sell_range}")
+                    st.markdown(f"**风险线：** {risk_line}")
+                    st.info(trigger)
+                    st.caption(f"{basis} · 行情时间 {quote_time}")
+
+
 def render_t_mode_panel(page_title: str = "做T判断") -> None:
     st.subheader(page_title)
     st.caption("固定持仓先看这里：先判断今天做不做T，再看支撑压力和买卖区间。")
@@ -2502,55 +2557,10 @@ def render_t_mode_panel(page_title: str = "做T判断") -> None:
                 "当日支撑压力与做T模式刷新",
             )
 
-    if t_mode_decision_df.empty:
+    if t_mode_decision_df.empty and opening_levels_df.empty:
         st.info("暂无做T模式，请先刷新开盘T区间和持仓买卖点。")
     else:
-        show_table(
-            "做T模式列表",
-            keep_columns(
-                t_mode_decision_df,
-                [
-                    "推荐模式",
-                    "股票名称",
-                    "股票代码",
-                    "推荐强度",
-                    "模式短句",
-                    "买入区间",
-                    "卖出区间",
-                    "风险线",
-                    "区间口径",
-                    "触发条件",
-                    "一句话理由",
-                    "当前价",
-                    "金融预警",
-                    "历史T胜率",
-                    "数据状态",
-                ],
-            ),
-            height=300,
-        )
-
-    if not opening_levels_df.empty:
-        show_table(
-            "支撑压力参考",
-            keep_columns(
-                opening_levels_df,
-                [
-                    "操作",
-                    "股票名称",
-                    "股票代码",
-                    "支撑位",
-                    "压力位",
-                    "买进区间",
-                    "卖出区间",
-                    "区间口径",
-                    "当前价",
-                    "AI辅助",
-                    "实时行情时间",
-                ],
-            ),
-            height=260,
-        )
+        render_t_holding_cards(t_mode_decision_df, opening_levels_df)
 
     if t_mode_decision_md:
         with st.expander("展开做T模式报告", expanded=False):

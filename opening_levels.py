@@ -192,33 +192,39 @@ def build_intraday_levels(
     if current_price <= 0 or day_high <= 0 or day_low <= 0:
         return {key: 0.0 for key in ["support", "pressure", "buy_low", "buy_high", "sell_low", "sell_high"]}
 
-    intraday_range = max(day_high - day_low, current_price * 0.006, atr * 0.18)
+    intraday_range = max(day_high - day_low, current_price * 0.008, atr * 0.12)
     support_candidates = [
-        value for value in [day_low, recent_low, minute_vwap * 0.997]
+        value for value in [day_low, recent_low, minute_vwap - intraday_range * 0.12]
         if 0 < value <= current_price
     ]
     support = max(day_low, max(support_candidates) if support_candidates else current_price * 0.994)
-    support = min(support, current_price * 0.999)
+    support = min(support, current_price * 0.998)
 
     pressure_candidates = [
-        value for value in [day_high, recent_high, minute_vwap * 1.003]
+        value for value in [day_high, recent_high, minute_vwap + intraday_range * 0.15]
         if value >= current_price
     ]
     pressure = min(pressure_candidates) if pressure_candidates else current_price + intraday_range * 0.35
     pressure = max(pressure, current_price * 1.003)
 
-    buy_low = max(day_low, support - intraday_range * 0.06)
-    buy_high = min(current_price * 0.999, support + intraday_range * 0.12)
-    sell_low = max(current_price * 1.003, pressure - intraday_range * 0.10)
-    sell_high = max(pressure + intraday_range * 0.08, sell_low + intraday_range * 0.12)
+    buy_low = max(day_low, support - intraday_range * 0.08)
+    buy_high = min(current_price * 0.998, support + intraday_range * 0.08)
+    minimum_t_spread = max(0.01, current_price * 0.006)
+    sell_low = max(current_price * 1.002, pressure - intraday_range * 0.06, buy_high + minimum_t_spread)
+    sell_high = max(pressure + intraday_range * 0.06, sell_low + intraday_range * 0.08)
+
+    buy_low = round(buy_low, 2)
+    buy_high = max(round(buy_high, 2), buy_low + 0.01)
+    sell_low = max(round(sell_low, 2), round(buy_high + minimum_t_spread, 2))
+    sell_high = max(round(sell_high, 2), sell_low + 0.01)
 
     return {
-        "support": round(support, 3),
-        "pressure": round(pressure, 3),
-        "buy_low": round(min(buy_low, buy_high), 3),
-        "buy_high": round(max(buy_low, buy_high), 3),
-        "sell_low": round(min(sell_low, sell_high), 3),
-        "sell_high": round(max(sell_low, sell_high), 3),
+        "support": round(support, 2),
+        "pressure": round(pressure, 2),
+        "buy_low": round(min(buy_low, buy_high), 2),
+        "buy_high": round(max(buy_low, buy_high), 2),
+        "sell_low": round(min(sell_low, sell_high), 2),
+        "sell_high": round(max(sell_low, sell_high), 2),
     }
 
 
@@ -486,36 +492,43 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
         current_price = safe_float(quote.get("最新价", 0)) or auction_price
         atr = calculate_atr(daily_df)
         minute_stats = today_minute_stats(minute_df, quote_date)
-        if minute_stats["minute_rows"] >= 3 and current_price > 0:
+        if current_price > 0:
+            quote_high = safe_float(quote.get("最高", 0))
+            quote_low = safe_float(quote.get("最低", 0))
+            day_high = max(
+                value for value in [current_price, quote_high, minute_stats["day_high"]]
+                if value > 0
+            )
+            day_low = min(
+                value for value in [current_price, quote_low, minute_stats["day_low"]]
+                if value > 0
+            )
+            recent_high = minute_stats["recent_high"] or day_high
+            recent_low = minute_stats["recent_low"] or day_low
+            minute_vwap = minute_stats["minute_vwap"] or safe_float(quote.get("今开", 0)) or current_price
             levels = build_intraday_levels(
                 current_price=current_price,
-                day_high=max(safe_float(quote.get("最高", 0)), minute_stats["day_high"]),
-                day_low=min(
-                    value for value in [safe_float(quote.get("最低", 0)), minute_stats["day_low"]]
-                    if value > 0
-                ),
-                recent_high=minute_stats["recent_high"],
-                recent_low=minute_stats["recent_low"],
-                minute_vwap=minute_stats["minute_vwap"],
+                day_high=day_high,
+                day_low=day_low,
+                recent_high=recent_high,
+                recent_low=recent_low,
+                minute_vwap=minute_vwap,
                 atr=atr,
             )
-            level_basis = "当日分钟线动态"
+            if minute_stats["minute_rows"] >= 3:
+                level_basis = "当日分钟线动态"
+            elif quote_high > 0 or quote_low > 0:
+                level_basis = "当日实时行情动态"
+            else:
+                level_basis = "当日集合竞价动态"
         else:
-            levels = build_levels(
-                previous_close=prev_close,
-                previous_high=prev_high,
-                previous_low=prev_low,
-                auction_price=auction_price,
-                current_price=current_price,
-                atr=atr,
-                personal_avg_return_pct=safe_float(trade["avg_return_pct"]),
-            )
-            level_basis = "前一日基准（当日分钟数据不足）"
+            levels = {key: 0.0 for key in ["support", "pressure", "buy_low", "buy_high", "sell_low", "sell_high"]}
+            level_basis = "等待当日行情"
         row = {
             "刷新时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "股票代码": code,
             "股票名称": name,
-            "状态": "成功",
+            "状态": "成功" if current_price > 0 else "当日行情不足",
             "操作": action_text(current_price, levels),
             "支撑位": levels["support"],
             "压力位": levels["pressure"],
@@ -524,8 +537,8 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             "昨收": round(prev_close, 3),
             "昨高": round(prev_high, 3),
             "昨低": round(prev_low, 3),
-            "集合竞价价": round(auction_price, 3) if auction_price else "",
-            "当前价": round(current_price, 3) if current_price else "",
+            "集合竞价价": round(auction_price, 2) if auction_price else "",
+            "当前价": round(current_price, 2) if current_price else "",
             "实时行情时间": " ".join(part for part in [quote_date, str(quote.get("行情时间", "")).strip()] if part),
             "区间口径": level_basis,
             "ATR": round(atr, 3) if atr else "",

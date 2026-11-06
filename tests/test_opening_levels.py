@@ -49,6 +49,9 @@ class OpeningLevelsTest(unittest.TestCase):
         self.assertLessEqual(levels["buy_high"], 52.0)
         self.assertGreater(levels["sell_low"], 52.0)
         self.assertLess(levels["buy_high"], levels["sell_low"])
+        self.assertGreaterEqual(levels["sell_low"] - levels["buy_high"], 0.31)
+        for value in levels.values():
+            self.assertEqual(value, round(value, 2))
 
     def test_minute_stats_reject_previous_trading_day(self):
         minute_df = pd.DataFrame({
