@@ -4,6 +4,7 @@
 """A股隔日T选股系统 Streamlit 页面入口。"""
 
 from pathlib import Path
+from html import escape
 import os
 import subprocess
 import sys
@@ -2475,7 +2476,11 @@ def render_opening_levels_panel() -> None:
             st.markdown(opening_levels_md)
 
 
-def render_t_holding_cards(decision_df: pd.DataFrame, levels_df: pd.DataFrame) -> None:
+def render_t_holding_cards(
+    decision_df: pd.DataFrame,
+    levels_df: pd.DataFrame,
+    view: str = "t-mode",
+) -> None:
     """完整展示固定持仓操作信息，避免宽表横向滚动。"""
 
     def latest_row(df: pd.DataFrame, code: str) -> dict:
@@ -2498,36 +2503,75 @@ def render_t_holding_cards(decision_df: pd.DataFrame, levels_df: pd.DataFrame) -
                 return str(current)
         return default
 
-    st.subheader("固定持仓当日T计划")
-    st.caption("区间只使用当日实时行情计算；历史数据仅用于估计波动宽度。价格均按可挂单的两位小数展示。")
-    holding_items = list(fixed_holding_name_map().items())
-    for start in range(0, len(holding_items), 2):
-        columns = st.columns(2)
-        for column, (code, configured_name) in zip(columns, holding_items[start:start + 2]):
-            decision = latest_row(decision_df, code)
-            levels = latest_row(levels_df, code)
-            name = value(decision, "股票名称", default=value(levels, "股票名称", default=configured_name))
-            mode = value(decision, "推荐模式", default="待刷新")
-            strength = value(decision, "推荐强度", default="-")
-            current_price = value(decision, "当前价", default=value(levels, "当前价"))
-            buy_range = value(decision, "买入区间", default=value(levels, "买进区间"))
-            sell_range = value(decision, "卖出区间", default=value(levels, "卖出区间"))
-            risk_line = value(decision, "风险线", default=value(levels, "支撑位"))
-            trigger = value(decision, "触发条件", "模式短句", default=value(levels, "AI辅助", default="请刷新当日行情"))
-            basis = value(decision, "区间口径", default=value(levels, "区间口径", default="等待当日行情"))
-            quote_time = value(levels, "实时行情时间", default=value(decision, "刷新时间"))
+    def safe_text(current: object) -> str:
+        return escape(str(current), quote=True)
 
-            with column:
-                with st.container(border=True):
-                    st.markdown(f"#### {name} · {code}")
-                    metric1, metric2, metric3 = st.columns(3)
-                    metric1.metric("当前价", current_price)
-                    metric2.metric("做T模式", mode)
-                    metric3.metric("强度", strength)
-                    st.markdown(f"**买入区间：** {buy_range}　　**卖出区间：** {sell_range}")
-                    st.markdown(f"**风险线：** {risk_line}")
-                    st.info(trigger)
-                    st.caption(f"{basis} · 行情时间 {quote_time}")
+    if view == "support":
+        st.subheader("固定持仓支撑压力")
+        st.caption("完整展示全部固定持仓；支撑、压力和买卖区间均使用当日行情。")
+    else:
+        st.subheader("固定持仓当日T计划")
+        st.caption("完整展示全部固定持仓；先看做T模式，再按当日买卖区间执行。")
+
+    cards = []
+    holding_items = list(fixed_holding_name_map().items())
+    for code, configured_name in holding_items:
+        decision = latest_row(decision_df, code)
+        levels = latest_row(levels_df, code)
+        name = value(decision, "股票名称", default=value(levels, "股票名称", default=configured_name))
+        mode = value(decision, "推荐模式", default="待刷新")
+        strength = value(decision, "推荐强度", default="-")
+        current_price = value(decision, "当前价", default=value(levels, "当前价"))
+        support = value(levels, "支撑位", default=value(decision, "支撑位", "风险线"))
+        pressure = value(levels, "压力位", default=value(decision, "压力位"))
+        buy_range = value(decision, "买入区间", default=value(levels, "买进区间"))
+        sell_range = value(decision, "卖出区间", default=value(levels, "卖出区间"))
+        risk_line = value(decision, "风险线", default=support)
+        trigger = value(decision, "触发条件", "模式短句", default=value(levels, "AI辅助", default="请刷新当日行情"))
+        operation = value(levels, "操作", default=mode)
+        ai_text = value(levels, "AI辅助", default=trigger)
+        basis = value(decision, "区间口径", default=value(levels, "区间口径", default="等待当日行情"))
+        quote_time = value(levels, "实时行情时间", default=value(decision, "刷新时间"))
+
+        if view == "support":
+            summary = f"<span>当前价<strong>{safe_text(current_price)}</strong></span><span>操作<strong>{safe_text(operation)}</strong></span>"
+            key_levels = f"<span>支撑位<strong>{safe_text(support)}</strong></span><span>压力位<strong>{safe_text(pressure)}</strong></span>"
+            advice = ai_text
+        else:
+            summary = f"<span>当前价<strong>{safe_text(current_price)}</strong></span><span>做T模式<strong>{safe_text(mode)}</strong></span><span>强度<strong>{safe_text(strength)}</strong></span>"
+            key_levels = f"<span>风险线<strong>{safe_text(risk_line)}</strong></span>"
+            advice = trigger
+
+        cards.append(
+            '<article class="holding-card">'
+            f'<h4>{safe_text(name)} <small>{safe_text(code)}</small></h4>'
+            f'<div class="holding-summary">{summary}</div>'
+            f'<div class="holding-zones"><span>买入区间<strong>{safe_text(buy_range)}</strong></span><span>卖出区间<strong>{safe_text(sell_range)}</strong></span></div>'
+            f'<div class="holding-levels">{key_levels}</div>'
+            f'<div class="holding-advice">{safe_text(advice)}</div>'
+            f'<footer>{safe_text(basis)} · 行情时间 {safe_text(quote_time)}</footer>'
+            '</article>'
+        )
+
+    st.markdown(
+        """
+        <style>
+        .holding-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(360px,1fr)); gap:14px; width:100%; }
+        .holding-card { border:1px solid rgba(128,128,128,.38); border-radius:6px; padding:18px; min-width:0; }
+        .holding-card h4 { font-size:22px; margin:0 0 14px; letter-spacing:0; }
+        .holding-card h4 small { color:#9ca3af; font-size:15px; font-weight:500; }
+        .holding-summary,.holding-zones,.holding-levels { display:flex; flex-wrap:wrap; gap:12px 28px; margin:10px 0; }
+        .holding-summary span,.holding-zones span,.holding-levels span { color:#9ca3af; font-size:14px; }
+        .holding-summary strong,.holding-zones strong,.holding-levels strong { color:#f3f4f6; display:block; font-size:18px; margin-top:2px; }
+        .holding-summary strong { color:#f3f4f6; font-size:24px; }
+        .holding-advice { background:rgba(43,105,163,.24); border-left:3px solid #3b82f6; padding:10px 12px; margin-top:13px; overflow-wrap:anywhere; }
+        .holding-card footer { color:#8b919b; font-size:12px; margin-top:12px; overflow-wrap:anywhere; }
+        @media (max-width:700px) { .holding-grid { grid-template-columns:minmax(0,1fr); } .holding-card { padding:14px; } }
+        </style>
+        <section class="holding-grid">
+        """ + "".join(cards) + "</section>",
+        unsafe_allow_html=True,
+    )
 
 
 def render_t_mode_panel(page_title: str = "做T判断") -> None:
@@ -2559,8 +2603,11 @@ def render_t_mode_panel(page_title: str = "做T判断") -> None:
 
     if t_mode_decision_df.empty and opening_levels_df.empty:
         st.info("暂无做T模式，请先刷新开盘T区间和持仓买卖点。")
-    else:
-        render_t_holding_cards(t_mode_decision_df, opening_levels_df)
+    render_t_holding_cards(
+        t_mode_decision_df,
+        opening_levels_df,
+        view="support" if page_title == "支撑压力" else "t-mode",
+    )
 
     if t_mode_decision_md:
         with st.expander("展开做T模式报告", expanded=False):
