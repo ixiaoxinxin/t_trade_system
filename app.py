@@ -2537,6 +2537,14 @@ def render_t_holding_cards(
             summary = f"<span>当前价<strong>{safe_text(current_price)}</strong></span><span>操作<strong>{safe_text(operation)}</strong></span>"
             key_levels = f"<span>支撑位<strong>{safe_text(support)}</strong></span><span>压力位<strong>{safe_text(pressure)}</strong></span>"
             advice = ai_text
+        elif view == "combined":
+            summary = f"<span>当前价<strong>{safe_text(current_price)}</strong></span><span>做T模式<strong>{safe_text(mode)}</strong></span><span>强度<strong>{safe_text(strength)}</strong></span>"
+            key_levels = (
+                f"<span>支撑位<strong>{safe_text(support)}</strong></span>"
+                f"<span>压力位<strong>{safe_text(pressure)}</strong></span>"
+                f"<span>风险线<strong>{safe_text(risk_line)}</strong></span>"
+            )
+            advice = trigger
         else:
             summary = f"<span>当前价<strong>{safe_text(current_price)}</strong></span><span>做T模式<strong>{safe_text(mode)}</strong></span><span>强度<strong>{safe_text(strength)}</strong></span>"
             key_levels = f"<span>风险线<strong>{safe_text(risk_line)}</strong></span>"
@@ -2574,9 +2582,9 @@ def render_t_holding_cards(
     )
 
 
-def render_t_mode_panel(page_title: str = "做T判断") -> None:
-    st.subheader(page_title)
-    st.caption("固定持仓先看这里：先判断今天做不做T，再看支撑压力和买卖区间。")
+def render_t_mode_panel() -> None:
+    st.subheader("做T判断与支撑压力")
+    st.caption("一个页面完成做T模式、支撑压力和买卖区间判断。")
     st.markdown(
         """
         <style>
@@ -2590,23 +2598,18 @@ def render_t_mode_panel(page_title: str = "做T判断") -> None:
         unsafe_allow_html=True,
     )
 
-    refresh_col1, refresh_col2 = st.columns(2)
-    with refresh_col1:
-        if st.button("刷新做T判断", key="refresh_t_mode_decision", width="stretch"):
-            run_main_command_and_refresh("t-mode")
-    with refresh_col2:
-        if st.button("刷新支撑压力", key="refresh_t_mode_opening_levels", width="stretch"):
-            run_main_commands_and_refresh(
-                ["opening-levels", "t-mode"],
-                "当日支撑压力与做T模式刷新",
-            )
+    if st.button("刷新做T判断与支撑压力", key="refresh_t_mode_and_levels", width="stretch"):
+        run_main_commands_and_refresh(
+            ["opening-levels", "t-mode"],
+            "当日支撑压力与做T模式刷新",
+        )
 
     if t_mode_decision_df.empty and opening_levels_df.empty:
         st.info("暂无做T模式，请先刷新开盘T区间和持仓买卖点。")
     render_t_holding_cards(
         t_mode_decision_df,
         opening_levels_df,
-        view="support" if page_title == "支撑压力" else "t-mode",
+        view="combined",
     )
 
     if t_mode_decision_md:
@@ -3054,8 +3057,7 @@ PAGE_CATALOG = [
     {"一级菜单": "准备工作", "二级菜单": "盘前预测", "状态": "已接入", "旧页面": "无", "功能": "9:25 后给开盘评分、开盘定性和今日策略。"},
     {"一级菜单": "准备工作", "二级菜单": "固定持仓", "状态": "已接入", "旧页面": "固定持仓", "功能": "集中查看固定持仓行情、买卖点、午盘和次日验证状态。"},
     {"一级菜单": "准备工作", "二级菜单": "单票决策", "状态": "已接入", "旧页面": "单票决策", "功能": "临时输入一只股票，生成单票操作结论和模型依据。"},
-    {"一级菜单": "日内交易", "二级菜单": "做T判断", "状态": "已接入", "旧页面": "无", "功能": "判断固定持仓适合先买再卖、先卖再买，还是不做T。"},
-    {"一级菜单": "日内交易", "二级菜单": "支撑压力", "状态": "已接入", "旧页面": "开盘T区间", "功能": "计算固定持仓和单票的支撑、压力、买进区间、卖出区间。"},
+    {"一级菜单": "日内交易", "二级菜单": "做T判断与支撑压力", "状态": "已接入", "旧页面": "做T判断 / 支撑压力", "功能": "统一判断做T模式，并计算固定持仓的支撑、压力及买卖区间。"},
     {"一级菜单": "隔日持仓", "二级菜单": "明日计划", "状态": "已接入", "旧页面": "明日计划", "功能": "生成明日计划，分开展示固定持仓处理和 A/B 候选。"},
     {"一级菜单": "隔日持仓", "二级菜单": "卖点信号", "状态": "已接入", "旧页面": "卖点信号 / 固定持仓", "功能": "查看和刷新持仓卖点，输出简短卖出理由。"},
     {"一级菜单": "隔日持仓", "二级菜单": "午盘验证", "状态": "已接入", "旧页面": "午盘验证", "功能": "14:00 前后验证上午结构和下午处理建议。"},
@@ -3195,8 +3197,7 @@ PAGE_RENDERERS = {
     "盘前预测": render_preopen_prediction_panel,
     "固定持仓": render_fixed_holding_panel,
     "单票决策": render_single_stock_panel,
-    "做T判断": render_t_mode_panel,
-    "支撑压力": lambda: render_t_mode_panel("支撑压力"),
+    "做T判断与支撑压力": render_t_mode_panel,
     "明日计划": render_trade_plan_panel,
     "卖点信号": render_sell_signal_panel,
     "午盘验证": render_lunch_workspace,
