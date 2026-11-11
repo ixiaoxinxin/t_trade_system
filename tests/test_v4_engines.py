@@ -60,6 +60,33 @@ class V4EngineTest(unittest.TestCase):
         )
         self.assertEqual(decisions.iloc[0]["推荐模式"], "先买再卖")
 
+    def test_t_mode_rejects_support_when_volume_confirms_selling(self):
+        opening = pd.DataFrame([{
+            "股票代码": "002192",
+            "股票名称": "融捷股份",
+            "买进区间": "49.0-49.5",
+            "卖出区间": "51.0-51.6",
+            "当前价": 49.3,
+            "支撑位": 49.0,
+            "压力位": 51.2,
+            "同时段量比": 1.4,
+            "量价方向": -0.4,
+            "量能权重": 33.3,
+            "量能结论": "放量抛压偏强",
+        }])
+
+        decisions = build_t_mode_decisions(
+            opening,
+            pd.DataFrame(),
+            pd.DataFrame([{"市场环境": "正常", "风险等级": "中低"}]),
+            pd.DataFrame(),
+            pd.DataFrame(),
+        )
+
+        self.assertEqual(decisions.iloc[0]["推荐模式"], "不做T")
+        self.assertEqual(decisions.iloc[0]["推荐强度"], "强")
+        self.assertIn("主动卖盘", decisions.iloc[0]["一句话理由"])
+
     def test_metal_macro_missing_data_is_explicit(self):
         df = build_metal_macro_snapshot(pd.DataFrame())
         self.assertTrue(df["数据状态"].eq("缺少价格").all())

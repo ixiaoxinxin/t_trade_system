@@ -6,7 +6,14 @@ import unittest
 
 import pandas as pd
 
-from opening_levels import action_text, build_intraday_levels, build_levels, resolve_stock, today_minute_stats
+from opening_levels import (
+    action_text,
+    build_intraday_levels,
+    build_levels,
+    calculate_volume_indicators,
+    resolve_stock,
+    today_minute_stats,
+)
 
 
 class OpeningLevelsTest(unittest.TestCase):
@@ -71,6 +78,22 @@ class OpeningLevelsTest(unittest.TestCase):
 
         self.assertEqual(code, "000725")
         self.assertEqual(name, "京东方A")
+
+    def test_volume_indicators_compare_same_time_and_direction(self):
+        minute_df = pd.DataFrame({
+            "datetime": pd.to_datetime([
+                "2026-11-10 09:31:00", "2026-11-10 09:32:00", "2026-11-10 09:33:00",
+                "2026-11-11 09:31:00", "2026-11-11 09:32:00", "2026-11-11 09:33:00",
+            ]),
+            "close": [10.0, 10.0, 10.0, 10.0, 10.1, 10.2],
+            "volume": [100, 100, 100, 150, 150, 150],
+        })
+
+        result = calculate_volume_indicators(minute_df, pd.DataFrame(), "2026-11-11")
+
+        self.assertEqual(result["rvol"], 1.5)
+        self.assertGreater(result["vdi"], 0.25)
+        self.assertEqual(result["volume_label"], "放量承接偏强")
 
 
 if __name__ == "__main__":

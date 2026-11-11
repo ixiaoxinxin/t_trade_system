@@ -125,6 +125,10 @@ def decision_from_row(row: pd.Series, context: dict[str, str], history: dict[str
     buy_status = first_text(row, ["买点状态", "操作"], "观察")
     risk_level = context.get("风险等级", "未知")
     market = context.get("市场环境", "未知")
+    rvol = safe_float(row.get("同时段量比", 0))
+    vdi = safe_float(row.get("量价方向", 0))
+    volume_weight = safe_float(row.get("量能权重", 0))
+    volume_label = first_text(row, ["量能结论"], "量能数据不足")
 
     data_status = "正常"
     if current_price <= 0 or buy_low <= 0 or buy_high <= 0 or sell_low <= 0:
@@ -137,9 +141,15 @@ def decision_from_row(row: pd.Series, context: dict[str, str], history: dict[str
             "触发条件": "先刷新开盘区间和持仓买卖点",
             "一句话理由": "价格或区间不完整，不能给实盘动作。",
             "数据状态": data_status,
+            "同时段量比": rvol,
+            "量价方向": vdi,
+            "量能权重": volume_weight,
+            "量能确认分": 50.0,
+            "量能结论": volume_label,
         }
 
-    if sell_signal in {"止损", "清仓"}:
+    hard_exit = sell_signal in {"止损", "清仓"}
+    if hard_exit:
         mode, strength = "不做T", "强"
         trigger = "先按卖点纪律退出，不补仓摊低成本"
         reason = f"{sell_signal}信号已触发，今天先控风险。"
@@ -162,9 +172,38 @@ def decision_from_row(row: pd.Series, context: dict[str, str], history: dict[str
         trigger = f"跌近 {buy_high:.3f} 再看低吸，冲近 {sell_low:.3f} 再看卖出"
         reason = "价格在区间中间，赔率不够清楚。"
 
+    near_buy = current_price <= buy_high * 1.005
+    near_pressure = pressure > 0 and current_price >= pressure * 0.985
+    if not hard_exit and rvol > 0:
+        if rvol < 0.7:
+            if strength == "强":
+                strength = "中"
+            reason += " 当前缩量，价位信号降一级。"
+        elif near_buy and rvol >= 1.2 and vdi < -0.25:
+            mode, strength = "不做T", "强"
+            trigger = f"买区出现放量抛压，等待重新站稳 {buy_high:.3f}"
+            reason = "价格虽靠近支撑，但主动卖盘占优，暂不低吸。"
+        elif near_buy and rvol >= 0.9 and vdi > 0.25:
+            mode = "先买再卖"
+            strength = "中" if risk_level in {"高", "极高"} else "强"
+            trigger = f"{buy_low:.3f}-{buy_high:.3f} 承接确认后低吸，{sell_low:.3f}-{sell_high:.3f} 卖出"
+            reason = "价格靠近支撑且量价承接同步，低吸条件得到确认。"
+        elif near_pressure and rvol >= 1.2 and vdi > 0.35:
+            mode, strength = "不做T", "中"
+            trigger = f"放量突破压力时不机械卖出，跌回 {pressure:.3f} 下方再判断"
+            reason = "压力位附近主动买盘占优，存在突破可能，避免卖飞。"
+        elif near_pressure and rvol >= 0.9 and vdi < -0.25:
+            mode, strength = "先卖再买", "强"
+            trigger = f"{sell_low:.3f}-{sell_high:.3f} 抛压确认先卖，{buy_low:.3f}-{buy_high:.3f} 再接"
+            reason = "价格靠近压力且主动卖盘增强，先卖条件得到确认。"
+
     if history.get("历史T次数", 0) >= 3 and history.get("历史T胜率", 0) < 0.45 and strength == "强":
         strength = "中"
         reason += " 该股历史T胜率偏低，强度下调。"
+
+    action_direction = 1 if mode == "先买再卖" else -1 if mode == "先卖再买" else 0
+    volume_confirmation = 50 + 50 * vdi * action_direction if action_direction else 50
+    volume_confirmation = round(min(100.0, max(0.0, volume_confirmation)), 1)
 
     return {
         "推荐模式": mode,
@@ -174,6 +213,11 @@ def decision_from_row(row: pd.Series, context: dict[str, str], history: dict[str
         "触发条件": trigger,
         "一句话理由": reason,
         "数据状态": data_status,
+        "同时段量比": rvol,
+        "量价方向": vdi,
+        "量能权重": volume_weight,
+        "量能确认分": volume_confirmation,
+        "量能结论": volume_label,
     }
 
 
@@ -218,6 +262,11 @@ def build_t_mode_decisions(
             "区间口径": first_text(row, ["区间口径"], "历史基准"),
             "触发条件": decision["触发条件"],
             "一句话理由": decision["一句话理由"],
+            "同时段量比": decision["同时段量比"],
+            "量价方向": decision["量价方向"],
+            "量能权重": decision["量能权重"],
+            "量能确认分": decision["量能确认分"],
+            "量能结论": decision["量能结论"],
             "当前价": first_float(row, ["当前价", "参考价", "集合竞价价"]),
             "支撑位": first_float(row, ["支撑位", "买点下限"]),
             "压力位": first_float(row, ["压力位", "买点上限"]),

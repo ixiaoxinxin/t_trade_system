@@ -43,7 +43,7 @@ DEFAULT_CONFIG = {
     "opening_levels": {
         "ai_enabled": True,
         "provider": "deepseek",
-        "prompt_version": "opening-levels-v1.1",
+        "prompt_version": "opening-levels-v1.2",
         "max_ai_stocks": 4,
     },
 }
@@ -176,6 +176,114 @@ def today_minute_stats(minute_df: pd.DataFrame, quote_date: str = "") -> dict[st
         "minute_vwap": minute_vwap,
         "latest_minute": str(today_df["datetime"].max()),
         "minute_rows": len(today_df),
+    }
+
+
+def trading_progress(current: pd.Timestamp) -> float:
+    """Return elapsed A-share trading-session progress in the range (0, 1]."""
+    minute = current.hour * 60 + current.minute
+    morning_start = 9 * 60 + 30
+    morning_end = 11 * 60 + 30
+    afternoon_start = 13 * 60
+    afternoon_end = 15 * 60
+    if minute <= morning_start:
+        elapsed = 1
+    elif minute <= morning_end:
+        elapsed = minute - morning_start
+    elif minute < afternoon_start:
+        elapsed = 120
+    elif minute <= afternoon_end:
+        elapsed = 120 + minute - afternoon_start
+    else:
+        elapsed = 240
+    return min(1.0, max(1 / 240, elapsed / 240))
+
+
+def calculate_volume_indicators(
+    minute_df: pd.DataFrame,
+    daily_df: pd.DataFrame,
+    quote_date: str = "",
+) -> dict[str, Any]:
+    """Compare price location, same-time volume and volume-weighted direction."""
+    result = {
+        "rvol": 0.0,
+        "vdi": 0.0,
+        "volume_weight": 0.0,
+        "volume_label": "量能基准不足，方向仅参考",
+        "volume_basis": "无可用量能基准",
+        "volume_samples": 0,
+    }
+    if minute_df.empty or "datetime" not in minute_df.columns or "volume" not in minute_df.columns:
+        return result
+
+    work = minute_df.copy()
+    work["datetime"] = pd.to_datetime(work["datetime"], errors="coerce")
+    work["volume"] = pd.to_numeric(work["volume"], errors="coerce").fillna(0)
+    work["close"] = pd.to_numeric(work.get("close", 0), errors="coerce")
+    work = work.dropna(subset=["datetime", "close"]).sort_values("datetime")
+    if work.empty:
+        return result
+
+    requested_date = pd.to_datetime(quote_date, errors="coerce")
+    target_date = requested_date.date() if pd.notna(requested_date) else work["datetime"].dt.date.max()
+    today = work[work["datetime"].dt.date.eq(target_date)].copy()
+    if today.empty:
+        return result
+
+    latest_time = today["datetime"].max().time()
+    current_volume = float(today["volume"].sum())
+    historical = work[work["datetime"].dt.date.lt(target_date)].copy()
+    historical = historical[historical["datetime"].dt.time.le(latest_time)]
+    samples = historical.groupby(historical["datetime"].dt.date)["volume"].sum().tail(20)
+    baseline = float(samples.mean()) if not samples.empty else 0.0
+    basis = f"近{len(samples)}日同时段均量" if baseline > 0 else ""
+
+    if baseline <= 0 and not daily_df.empty and "volume" in daily_df.columns:
+        daily = daily_df.copy()
+        daily["date"] = pd.to_datetime(daily.get("date"), errors="coerce")
+        daily["volume"] = pd.to_numeric(daily["volume"], errors="coerce").fillna(0)
+        completed = daily[daily["date"].dt.date.lt(target_date)]["volume"].tail(20)
+        completed = completed[completed.gt(0)]
+        if not completed.empty:
+            baseline = float(completed.mean()) * trading_progress(today["datetime"].max())
+            samples = completed
+            basis = f"近{len(completed)}日均量按交易进度折算"
+
+    rvol = current_volume / baseline if baseline > 0 else 0.0
+    if rvol > 10:
+        rvol = 0.0
+        basis = "量能单位不一致，暂不参与判断"
+
+    recent = today.tail(20)
+    returns = recent["close"].pct_change().fillna(0)
+    weighted_move = returns * recent["volume"]
+    denominator = float((returns.abs() * recent["volume"]).sum())
+    vdi = float(weighted_move.sum() / denominator) if denominator > 0 else 0.0
+    vdi = min(1.0, max(-1.0, vdi))
+    volume_weight = 0.10 + 0.25 * min(rvol / 1.5, 1.0) if rvol > 0 else 0.0
+
+    if rvol <= 0:
+        label = "量能基准不足，方向仅参考"
+    elif rvol < 0.7:
+        label = "缩量，区间可信度下调"
+    elif rvol >= 1.2 and vdi > 0.25:
+        label = "放量承接偏强"
+    elif rvol >= 1.2 and vdi < -0.25:
+        label = "放量抛压偏强"
+    elif vdi > 0.25:
+        label = "承接偏强"
+    elif vdi < -0.25:
+        label = "抛压偏强"
+    else:
+        label = "量价方向均衡"
+
+    return {
+        "rvol": round(rvol, 2),
+        "vdi": round(vdi, 2),
+        "volume_weight": round(volume_weight, 3),
+        "volume_label": label,
+        "volume_basis": basis or "无可用量能基准",
+        "volume_samples": int(len(samples)),
     }
 
 
@@ -349,7 +457,7 @@ def call_ai(config: dict, rows: list[dict[str, Any]]) -> tuple[dict[str, str], l
     api_key_env = str(current_provider_config.get("api_key_env", "DEEPSEEK_API_KEY"))
     api_key = os.environ.get(api_key_env, "").strip()
     model = str(current_provider_config.get("model", "deepseek-chat"))
-    prompt_version = str(opening_config.get("prompt_version", "opening-levels-v1.1"))
+    prompt_version = str(opening_config.get("prompt_version", "opening-levels-v1.2"))
     if not api_key:
         return {}, [usage_row(provider, model, prompt_version, 0, 0, 0.0, f"missing_api_key:{api_key_env}")]
 
@@ -357,8 +465,9 @@ def call_ai(config: dict, rows: list[dict[str, Any]]) -> tuple[dict[str, str], l
         {
             "role": "system",
             "content": (
-                "你是A股日内T辅助风控助手。只基于给定JSON做简短校验，输出JSON对象，"
-                "key为股票代码，value为不超过28个汉字的操作提示。不要编造行情。"
+                "你是A股日内T辅助风控助手。必须交叉核对当前价所处买卖区间、同时段量比RVOL、"
+                "量价方向VDI和支撑压力，只基于给定JSON输出JSON对象。key为股票代码，value为"
+                "不超过36个汉字的具体动作与否决条件；量价冲突时优先提示等待，不要编造行情。"
             ),
         },
         {
@@ -492,6 +601,7 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
         current_price = safe_float(quote.get("最新价", 0)) or auction_price
         atr = calculate_atr(daily_df)
         minute_stats = today_minute_stats(minute_df, quote_date)
+        volume_indicators = calculate_volume_indicators(minute_df, daily_df, quote_date)
         if current_price > 0:
             quote_high = safe_float(quote.get("最高", 0))
             quote_low = safe_float(quote.get("最低", 0))
@@ -541,6 +651,12 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             "当前价": round(current_price, 2) if current_price else "",
             "实时行情时间": " ".join(part for part in [quote_date, str(quote.get("行情时间", "")).strip()] if part),
             "区间口径": level_basis,
+            "同时段量比": volume_indicators["rvol"],
+            "量价方向": volume_indicators["vdi"],
+            "量能权重": round(volume_indicators["volume_weight"] * 100, 1),
+            "量能结论": volume_indicators["volume_label"],
+            "量能口径": volume_indicators["volume_basis"],
+            "量能样本数": volume_indicators["volume_samples"],
             "ATR": round(atr, 3) if atr else "",
             "前15分钟高": round(minute_stats["morning_high"], 3) if minute_stats["morning_high"] else "",
             "前15分钟低": round(minute_stats["morning_low"], 3) if minute_stats["morning_low"] else "",
@@ -566,7 +682,7 @@ def write_report(df: pd.DataFrame, api_usage: list[dict[str, Any]]) -> None:
         "",
         f"- 生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         "- 用途：开盘后先看支撑/压力，再决定是否低吸、止盈或等待。",
-        "- 口径：前一交易日日线 + 当日集合竞价/开盘价 + 分钟线 + 历史T交易 + 模型概率；AI只做辅助解释。",
+        "- 口径：支撑压力 + 当前价位置 + 同时段量比RVOL + 量价方向VDI + 历史T交易 + 模型概率；AI只做辅助解释。",
         "",
     ]
     if not df.empty:

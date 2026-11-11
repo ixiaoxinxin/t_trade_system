@@ -2532,6 +2532,13 @@ def render_t_holding_cards(
         ai_text = value(levels, "AI辅助", default=trigger)
         basis = value(decision, "区间口径", default=value(levels, "区间口径", default="等待当日行情"))
         quote_time = value(levels, "实时行情时间", default=value(decision, "刷新时间"))
+        rvol = value(decision, "同时段量比", default=value(levels, "同时段量比"))
+        vdi = value(decision, "量价方向", default=value(levels, "量价方向"))
+        volume_weight = value(decision, "量能权重", default=value(levels, "量能权重"))
+        volume_confirmation = value(decision, "量能确认分")
+        volume_label = value(decision, "量能结论", default=value(levels, "量能结论", default="量能数据不足"))
+        rvol_text = f"{rvol}x" if rvol != "-" else "-"
+        weight_text = f"{volume_weight}%" if volume_weight != "-" else "-"
 
         if view == "support":
             summary = f"<span>当前价<strong>{safe_text(current_price)}</strong></span><span>操作<strong>{safe_text(operation)}</strong></span>"
@@ -2556,6 +2563,7 @@ def render_t_holding_cards(
             f'<div class="holding-summary">{summary}</div>'
             f'<div class="holding-zones"><span>买入区间<strong>{safe_text(buy_range)}</strong></span><span>卖出区间<strong>{safe_text(sell_range)}</strong></span></div>'
             f'<div class="holding-levels">{key_levels}</div>'
+            f'<div class="holding-volume"><span>同时段量比<strong>{safe_text(rvol_text)}</strong></span><span>量价方向<strong>{safe_text(vdi)}</strong></span><span>量能权重<strong>{safe_text(weight_text)}</strong></span><span>动作确认分<strong>{safe_text(volume_confirmation)}</strong></span><span>量能结论<strong>{safe_text(volume_label)}</strong></span></div>'
             f'<div class="holding-advice">{safe_text(advice)}</div>'
             f'<footer>{safe_text(basis)} · 行情时间 {safe_text(quote_time)}</footer>'
             '</article>'
@@ -2568,10 +2576,11 @@ def render_t_holding_cards(
         .holding-card { border:1px solid rgba(128,128,128,.38); border-radius:6px; padding:18px; min-width:0; }
         .holding-card h4 { font-size:22px; margin:0 0 14px; letter-spacing:0; }
         .holding-card h4 small { color:#9ca3af; font-size:15px; font-weight:500; }
-        .holding-summary,.holding-zones,.holding-levels { display:flex; flex-wrap:wrap; gap:12px 28px; margin:10px 0; }
-        .holding-summary span,.holding-zones span,.holding-levels span { color:#9ca3af; font-size:14px; }
-        .holding-summary strong,.holding-zones strong,.holding-levels strong { color:#f3f4f6; display:block; font-size:18px; margin-top:2px; }
+        .holding-summary,.holding-zones,.holding-levels,.holding-volume { display:flex; flex-wrap:wrap; gap:12px 28px; margin:10px 0; }
+        .holding-summary span,.holding-zones span,.holding-levels span,.holding-volume span { color:#9ca3af; font-size:14px; }
+        .holding-summary strong,.holding-zones strong,.holding-levels strong,.holding-volume strong { color:#f3f4f6; display:block; font-size:18px; margin-top:2px; }
         .holding-summary strong { color:#f3f4f6; font-size:24px; }
+        .holding-volume { border-top:1px solid rgba(128,128,128,.24); padding-top:10px; }
         .holding-advice { background:rgba(43,105,163,.24); border-left:3px solid #3b82f6; padding:10px 12px; margin-top:13px; overflow-wrap:anywhere; }
         .holding-card footer { color:#8b919b; font-size:12px; margin-top:12px; overflow-wrap:anywhere; }
         @media (max-width:700px) { .holding-grid { grid-template-columns:minmax(0,1fr); } .holding-card { padding:14px; } }
