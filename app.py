@@ -3058,6 +3058,126 @@ def render_validation_review_panel() -> None:
     )
 
 
+T_KNOWLEDGE_VERSIONS = [
+    {
+        "version": "v1.0",
+        "date": "2026-11-12",
+        "title": "做T判断与支撑压力",
+        "summary": "先判断能不能做，再判断先买还是先卖；价位负责定位，量能负责确认。",
+        "review": [
+            "强、中、弱必须绑定量比和量价方向阈值，不能只给主观标签。",
+            "把观察条件和执行条件分开，未同时满足价位与量能时不操作。",
+            "买卖区间必须标注行情时间，超过5分钟未刷新就降级为仅参考。",
+            "每个动作都要写清取消条件，跌破支撑、放量反向或大盘转弱立即停手。",
+        ],
+        "branches": [
+            {
+                "name": "1. 市场门槛",
+                "tone": "red",
+                "items": ["大盘与板块是否允许做T", "系统风险时只减仓不低吸", "板块逆势时降低动作强度"],
+            },
+            {
+                "name": "2. 价位结构",
+                "tone": "blue",
+                "items": ["支撑位决定低吸观察区", "压力位决定卖出观察区", "区间必须使用当日分钟行情"],
+            },
+            {
+                "name": "3. 量能确认",
+                "tone": "cyan",
+                "items": ["RVOL判断当前是否放量", "VDI判断承接还是抛压", "缩量时所有信号降一级"],
+            },
+            {
+                "name": "4. 模式选择",
+                "tone": "green",
+                "items": ["支撑承接：先买再卖", "压力抛压：先卖再买", "量价冲突：不做T"],
+            },
+            {
+                "name": "5. 执行纪律",
+                "tone": "amber",
+                "items": ["到价且确认后分批执行", "风险线失守立即停止", "不追价、不摊低错误成本"],
+            },
+            {
+                "name": "6. 盘后复盘",
+                "tone": "violet",
+                "items": ["记录实际先后路径", "比较理论区间与真实成交", "修正阈值并沉淀标签"],
+            },
+        ],
+    },
+]
+
+
+def render_t_knowledge_page() -> None:
+    versions = sorted(T_KNOWLEDGE_VERSIONS, key=lambda item: item["date"], reverse=True)
+    current_index = min(int(st.session_state.get("t_knowledge_page", 0)), len(versions) - 1)
+    current = versions[current_index]
+
+    st.title("做T判断与支撑压力知识库")
+    st.caption("版本按时间倒序排列，最新版本默认置顶；使用翻页查看历史版本。")
+
+    newer_col, page_col, older_col = st.columns([1, 2, 1])
+    with newer_col:
+        if st.button("← 较新版本", disabled=current_index == 0, width="stretch"):
+            st.session_state["t_knowledge_page"] = current_index - 1
+            st.rerun()
+    with page_col:
+        st.markdown(
+            f'<div class="knowledge-page-count">{escape(current["version"])} · {current_index + 1}/{len(versions)} · {escape(current["date"])}</div>',
+            unsafe_allow_html=True,
+        )
+    with older_col:
+        if st.button("较早版本 →", disabled=current_index >= len(versions) - 1, width="stretch"):
+            st.session_state["t_knowledge_page"] = current_index + 1
+            st.rerun()
+
+    review_items = "".join(f"<li>{escape(item)}</li>" for item in current["review"])
+    branch_html = []
+    for branch in current["branches"]:
+        items = "".join(f"<li>{escape(item)}</li>" for item in branch["items"])
+        branch_html.append(
+            f'<section class="knowledge-branch {escape(branch["tone"])}">'
+            f'<h3>{escape(branch["name"])}</h3><ul>{items}</ul></section>'
+        )
+
+    st.markdown(
+        f"""
+        <style>
+        .knowledge-page-count {{ text-align:center; color:#b8bec8; font-size:17px; padding:8px 0; }}
+        .knowledge-review {{ border-left:5px solid #ef4444; background:rgba(127,29,29,.18); padding:18px 22px; margin:20px 0 30px; }}
+        .knowledge-review h2 {{ font-size:24px; margin:0 0 10px; }}
+        .knowledge-review ul {{ margin:0; padding-left:24px; columns:2; column-gap:42px; }}
+        .knowledge-review li {{ font-size:17px; line-height:1.65; break-inside:avoid; margin:4px 0; }}
+        .knowledge-root {{ max-width:720px; margin:0 auto; text-align:center; border:2px solid #ef4444; background:#171b23; padding:20px; border-radius:6px; }}
+        .knowledge-root strong {{ display:block; font-size:29px; line-height:1.25; }}
+        .knowledge-root span {{ display:block; color:#aab1bc; font-size:17px; margin-top:8px; }}
+        .knowledge-trunk {{ width:2px; height:34px; background:#596170; margin:0 auto; }}
+        .knowledge-map {{ position:relative; display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:18px; }}
+        .knowledge-map:before {{ content:""; position:absolute; left:16.66%; right:16.66%; top:-18px; height:2px; background:#596170; }}
+        .knowledge-branch {{ position:relative; border:1px solid #3a414d; border-top:5px solid #6b7280; background:#12161d; padding:20px; min-height:205px; border-radius:6px; }}
+        .knowledge-branch:before {{ content:""; position:absolute; top:-20px; left:50%; width:2px; height:18px; background:#596170; }}
+        .knowledge-branch h3 {{ font-size:22px; margin:0 0 12px; }}
+        .knowledge-branch ul {{ margin:0; padding-left:21px; }}
+        .knowledge-branch li {{ color:#d4d8df; font-size:16px; line-height:1.6; margin:5px 0; }}
+        .knowledge-branch.red {{ border-top-color:#ef4444; }} .knowledge-branch.blue {{ border-top-color:#3b82f6; }}
+        .knowledge-branch.cyan {{ border-top-color:#06b6d4; }} .knowledge-branch.green {{ border-top-color:#22c55e; }}
+        .knowledge-branch.amber {{ border-top-color:#f59e0b; }} .knowledge-branch.violet {{ border-top-color:#8b5cf6; }}
+        @media (max-width:1050px) {{ .knowledge-map {{ grid-template-columns:repeat(2,minmax(0,1fr)); }} .knowledge-map:before,.knowledge-branch:before {{ display:none; }} }}
+        @media (max-width:700px) {{ .knowledge-review ul {{ columns:1; }} .knowledge-map {{ grid-template-columns:1fr; }} .knowledge-root strong {{ font-size:24px; }} }}
+        </style>
+        <section class="knowledge-review">
+            <h2>日内交易点评 · v1.0 最简单修改意见</h2>
+            <ul>{review_items}</ul>
+        </section>
+        <div class="knowledge-root">
+            <strong>{escape(current["title"])} · {escape(current["version"])}</strong>
+            <span>{escape(current["summary"])}</span>
+        </div>
+        <div class="knowledge-trunk"></div>
+        <div class="knowledge-map">{"".join(branch_html)}</div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 PAGE_CATALOG = [
     {"一级菜单": "数据前瞻", "二级菜单": "隔日外盘", "状态": "待开发", "旧页面": "无", "功能": "隔夜外盘、美元、美债、商品期货等开盘前参考。"},
     {"一级菜单": "数据前瞻", "二级菜单": "金银纵横", "状态": "已接入", "旧页面": "无", "功能": "金银比、金油比、美元和利率压力的资源方向辅助判断。"},
@@ -3077,6 +3197,7 @@ PAGE_CATALOG = [
     {"一级菜单": "模型构建", "二级菜单": "模型训练", "状态": "已接入", "旧页面": "模型训练", "功能": "训练方向、收益率、校准和解释相关模型。"},
     {"一级菜单": "模型构建", "二级菜单": "模型预测", "状态": "已接入", "旧页面": "模型预测", "功能": "运行模型预测、概率校准、解释和预测回顾。"},
     {"一级菜单": "模型构建", "二级菜单": "数据复盘", "状态": "已接入", "旧页面": "数据复盘 / 因子表现", "功能": "集中看今日模型报告、预测回顾、因子表现。"},
+    {"一级菜单": "知识库", "二级菜单": "做T知识库", "状态": "v1.0", "旧页面": "无", "功能": "用版本化思维导图沉淀做T判断、支撑压力、量能确认和执行纪律。"},
 ]
 
 
@@ -3216,6 +3337,7 @@ PAGE_RENDERERS = {
     "模型训练": render_model_training_panel,
     "模型预测": render_model_prediction_panel,
     "数据复盘": render_data_review_page,
+    "做T知识库": render_t_knowledge_page,
 }
 
 
@@ -3263,7 +3385,8 @@ debug_page = st.query_params.get("page", "")
 selected_page = debug_page if debug_page in PAGE_RENDERERS else render_sidebar_menu()
 selected_meta = PAGE_META.get(selected_page, {})
 
-if selected_page != "做T判断与支撑压力":
+standalone_pages = {"做T判断与支撑压力", "做T知识库"}
+if selected_page not in standalone_pages:
     st.title("A股隔日T选股系统")
     st.caption("按实盘操作顺序重组：数据前瞻 → 准备工作 → 日内交易 → 隔日持仓 → 交易记录 → 模型构建。")
     render_scheduled_refresh_status()
@@ -3276,7 +3399,7 @@ if selected_page != "做T判断与支撑压力":
         trade_record_df=trade_record_df,
     )
 
-if selected_meta and selected_page != "做T判断与支撑压力":
+if selected_meta and selected_page not in standalone_pages:
     st.caption(f"{selected_meta['一级菜单']} > {selected_meta['二级菜单']} · {selected_meta['状态']}")
     st.divider()
 PAGE_RENDERERS.get(selected_page, lambda: render_missing_page(selected_page))()
