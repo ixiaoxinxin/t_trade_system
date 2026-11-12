@@ -1187,14 +1187,6 @@ def render_fixed_holding_snapshot(
 
 
 # =========================
-# 页面主体
-# =========================
-
-st.title("A股隔日T选股系统")
-st.caption("按实盘操作顺序重组：数据前瞻 → 准备工作 → 日内交易 → 隔日持仓 → 交易记录 → 模型构建。")
-render_scheduled_refresh_status()
-
-# =========================
 # 读取数据
 # =========================
 
@@ -1249,15 +1241,6 @@ lunch_df = sort_fixed_holdings_first(mark_fixed_holdings(lunch_df))
 next_df = sort_fixed_holdings_first(mark_fixed_holdings(next_df))
 
 bought_codes = load_bought_codes(trade_record_df)
-
-show_top_metrics(
-    market_df=market_df,
-    final_df=final_df,
-    sell_df=sell_signal_df,
-    lunch_df=lunch_df,
-    next_df=next_df,
-    trade_record_df=trade_record_df,
-)
 
 st.divider()
 
@@ -2572,18 +2555,27 @@ def render_t_holding_cards(
     st.markdown(
         """
         <style>
-        .holding-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(360px,1fr)); gap:14px; width:100%; }
-        .holding-card { border:1px solid rgba(128,128,128,.38); border-radius:6px; padding:18px; min-width:0; }
-        .holding-card h4 { font-size:22px; margin:0 0 14px; letter-spacing:0; }
-        .holding-card h4 small { color:#9ca3af; font-size:15px; font-weight:500; }
-        .holding-summary,.holding-zones,.holding-levels,.holding-volume { display:flex; flex-wrap:wrap; gap:12px 28px; margin:10px 0; }
-        .holding-summary span,.holding-zones span,.holding-levels span,.holding-volume span { color:#9ca3af; font-size:14px; }
-        .holding-summary strong,.holding-zones strong,.holding-levels strong,.holding-volume strong { color:#f3f4f6; display:block; font-size:18px; margin-top:2px; }
-        .holding-summary strong { color:#f3f4f6; font-size:24px; }
-        .holding-volume { border-top:1px solid rgba(128,128,128,.24); padding-top:10px; }
-        .holding-advice { background:rgba(43,105,163,.24); border-left:3px solid #3b82f6; padding:10px 12px; margin-top:13px; overflow-wrap:anywhere; }
-        .holding-card footer { color:#8b919b; font-size:12px; margin-top:12px; overflow-wrap:anywhere; }
-        @media (max-width:700px) { .holding-grid { grid-template-columns:minmax(0,1fr); } .holding-card { padding:14px; } }
+        .holding-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:22px; width:100%; }
+        .holding-card { border:1px solid rgba(148,163,184,.42); border-radius:8px; padding:28px; min-width:0; min-height:390px; background:rgba(17,24,39,.2); }
+        .holding-card h4 { font-size:30px; line-height:1.2; margin:0 0 22px; letter-spacing:0; }
+        .holding-card h4 small { color:#9ca3af; font-size:18px; font-weight:500; }
+        .holding-summary,.holding-zones,.holding-levels,.holding-volume { display:flex; flex-wrap:wrap; gap:18px 38px; margin:16px 0; }
+        .holding-summary span,.holding-zones span,.holding-levels span,.holding-volume span { color:#a8afb9; font-size:17px; line-height:1.35; }
+        .holding-summary strong,.holding-zones strong,.holding-levels strong,.holding-volume strong { color:#f3f4f6; display:block; font-size:22px; line-height:1.35; margin-top:5px; }
+        .holding-summary strong { font-size:32px; }
+        .holding-volume { border-top:1px solid rgba(148,163,184,.25); padding-top:16px; }
+        .holding-advice { background:rgba(43,105,163,.24); border-left:4px solid #3b82f6; padding:15px 17px; margin-top:18px; font-size:18px; line-height:1.55; overflow-wrap:anywhere; }
+        .holding-card footer { color:#939aa5; font-size:15px; line-height:1.45; margin-top:16px; overflow-wrap:anywhere; }
+        @media (max-width:1100px) {
+            .holding-grid { grid-template-columns:minmax(0,1fr); }
+            .holding-card { min-height:0; }
+        }
+        @media (max-width:700px) {
+            .holding-grid { gap:14px; }
+            .holding-card { padding:20px; }
+            .holding-card h4 { font-size:25px; }
+            .holding-summary strong { font-size:27px; }
+        }
         </style>
         <section class="holding-grid">
         """ + "".join(cards) + "</section>",
@@ -2592,11 +2584,18 @@ def render_t_holding_cards(
 
 
 def render_t_mode_panel() -> None:
-    st.subheader("做T判断与支撑压力")
-    st.caption("一个页面完成做T模式、支撑压力和买卖区间判断。")
+    st.title("日内交易 > 做T判断与支撑压力")
+    st.caption("先看量价确认后的做T模式，再按当日支撑、压力和买卖区间执行。")
     st.markdown(
         """
         <style>
+        .block-container {
+            max-width: none !important;
+            padding-top: 2rem !important;
+            padding-left: 2.2rem !important;
+            padding-right: 2.2rem !important;
+        }
+        h1 { font-size: 2.55rem !important; line-height: 1.2 !important; }
         div[data-testid="stDataFrame"] div[role="gridcell"],
         div[data-testid="stDataFrame"] div[role="columnheader"] {
             font-size: 18px !important;
@@ -3263,7 +3262,21 @@ def render_sidebar_menu() -> str:
 debug_page = st.query_params.get("page", "")
 selected_page = debug_page if debug_page in PAGE_RENDERERS else render_sidebar_menu()
 selected_meta = PAGE_META.get(selected_page, {})
-if selected_meta:
+
+if selected_page != "做T判断与支撑压力":
+    st.title("A股隔日T选股系统")
+    st.caption("按实盘操作顺序重组：数据前瞻 → 准备工作 → 日内交易 → 隔日持仓 → 交易记录 → 模型构建。")
+    render_scheduled_refresh_status()
+    show_top_metrics(
+        market_df=market_df,
+        final_df=final_df,
+        sell_df=sell_signal_df,
+        lunch_df=lunch_df,
+        next_df=next_df,
+        trade_record_df=trade_record_df,
+    )
+
+if selected_meta and selected_page != "做T判断与支撑压力":
     st.caption(f"{selected_meta['一级菜单']} > {selected_meta['二级菜单']} · {selected_meta['状态']}")
     st.divider()
 PAGE_RENDERERS.get(selected_page, lambda: render_missing_page(selected_page))()
