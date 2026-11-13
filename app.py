@@ -2520,8 +2520,12 @@ def render_t_holding_cards(
         volume_weight = value(decision, "量能权重", default=value(levels, "量能权重"))
         volume_confirmation = value(decision, "量能确认分")
         volume_label = value(decision, "量能结论", default=value(levels, "量能结论", default="量能数据不足"))
+        trend_state = value(decision, "分时趋势", default=value(levels, "分时趋势", default="数据不足"))
+        trend_gate = value(decision, "趋势门槛", default=value(levels, "趋势门槛", default="仅参考"))
+        vwap_deviation = value(decision, "VWAP偏离", default=value(levels, "VWAP偏离"))
         rvol_text = f"{rvol}x" if rvol != "-" else "-"
         weight_text = f"{volume_weight}%" if volume_weight != "-" else "-"
+        vwap_text = f"{vwap_deviation}%" if vwap_deviation != "-" else "-"
 
         if view == "support":
             summary = f"<span>当前价<strong>{safe_text(current_price)}</strong></span><span>操作<strong>{safe_text(operation)}</strong></span>"
@@ -2546,7 +2550,7 @@ def render_t_holding_cards(
             f'<div class="holding-summary">{summary}</div>'
             f'<div class="holding-zones"><span>买入区间<strong>{safe_text(buy_range)}</strong></span><span>卖出区间<strong>{safe_text(sell_range)}</strong></span></div>'
             f'<div class="holding-levels">{key_levels}</div>'
-            f'<div class="holding-volume"><span>同时段量比<strong>{safe_text(rvol_text)}</strong></span><span>量价方向<strong>{safe_text(vdi)}</strong></span><span>量能权重<strong>{safe_text(weight_text)}</strong></span><span>动作确认分<strong>{safe_text(volume_confirmation)}</strong></span><span>量能结论<strong>{safe_text(volume_label)}</strong></span></div>'
+            f'<div class="holding-volume"><span>分时趋势<strong>{safe_text(trend_state)}</strong></span><span>趋势门槛<strong>{safe_text(trend_gate)}</strong></span><span>VWAP偏离<strong>{safe_text(vwap_text)}</strong></span><span>同时段量比<strong>{safe_text(rvol_text)}</strong></span><span>量价方向<strong>{safe_text(vdi)}</strong></span><span>量能权重<strong>{safe_text(weight_text)}</strong></span><span>动作确认分<strong>{safe_text(volume_confirmation)}</strong></span><span>量能结论<strong>{safe_text(volume_label)}</strong></span></div>'
             f'<div class="holding-advice">{safe_text(advice)}</div>'
             f'<footer>{safe_text(basis)} · 行情时间 {safe_text(quote_time)}</footer>'
             '</article>'
@@ -3060,6 +3064,55 @@ def render_validation_review_panel() -> None:
 
 T_KNOWLEDGE_VERSIONS = [
     {
+        "version": "v2.0",
+        "date": "2026-11-13",
+        "title": "做T判断与支撑压力",
+        "summary": "价位负责定位，量能负责确认，分时趋势负责决定现在能不能执行。",
+        "review": [
+            "新增分时趋势门槛：价格处于下行或低位修复时，禁止低吸和卖后回补。",
+            "先买再卖必须等止跌或回升，不能把不断下移的支撑位当成买点。",
+            "先卖再买的回补条件改为“进入买区且分时止跌”，不再只看价格到位。",
+            "卡片增加分时趋势、VWAP偏离和趋势门槛，明确动作为什么被允许或否决。",
+        ],
+        "branches": [
+            {
+                "name": "1. 市场门槛",
+                "tone": "red",
+                "items": ["大盘与板块是否允许做T", "系统风险时只减仓不低吸", "板块逆势时降低动作强度"],
+            },
+            {
+                "name": "2. 价位结构",
+                "tone": "blue",
+                "items": ["支撑与压力只负责定位", "区间使用当日分钟行情", "支撑下移不等于出现买点"],
+            },
+            {
+                "name": "3. 量能确认",
+                "tone": "cyan",
+                "items": ["RVOL判断是否放量", "VDI判断承接还是抛压", "缩量时信号降低一级"],
+            },
+            {
+                "name": "4. 分时趋势门槛",
+                "tone": "pink",
+                "items": ["最近20分钟趋势斜率", "当前价相对当日VWAP", "低点是否继续下移"],
+            },
+            {
+                "name": "5. 模式选择",
+                "tone": "green",
+                "items": ["止跌承接：先买再卖", "压力抛压：先卖再买", "下行或量价冲突：不做T"],
+            },
+            {
+                "name": "6. 执行纪律",
+                "tone": "amber",
+                "items": ["到价、量能、趋势三重确认", "风险线失守立即停止", "回补必须等待分时止跌"],
+            },
+            {
+                "name": "7. 盘后复盘",
+                "tone": "violet",
+                "items": ["记录高低点先后顺序", "验证趋势门槛是否避开下跌", "修正阈值并沉淀标签"],
+            },
+        ],
+    },
+    {
         "version": "v1.0",
         "date": "2026-11-12",
         "title": "做T判断与支撑压力",
@@ -3159,12 +3212,13 @@ def render_t_knowledge_page() -> None:
         .knowledge-branch li {{ color:#d4d8df; font-size:16px; line-height:1.6; margin:5px 0; }}
         .knowledge-branch.red {{ border-top-color:#ef4444; }} .knowledge-branch.blue {{ border-top-color:#3b82f6; }}
         .knowledge-branch.cyan {{ border-top-color:#06b6d4; }} .knowledge-branch.green {{ border-top-color:#22c55e; }}
+        .knowledge-branch.pink {{ border-top-color:#ec4899; }}
         .knowledge-branch.amber {{ border-top-color:#f59e0b; }} .knowledge-branch.violet {{ border-top-color:#8b5cf6; }}
         @media (max-width:1050px) {{ .knowledge-map {{ grid-template-columns:repeat(2,minmax(0,1fr)); }} .knowledge-map:before,.knowledge-branch:before {{ display:none; }} }}
         @media (max-width:700px) {{ .knowledge-review ul {{ columns:1; }} .knowledge-map {{ grid-template-columns:1fr; }} .knowledge-root strong {{ font-size:24px; }} }}
         </style>
         <section class="knowledge-review">
-            <h2>日内交易点评 · v1.0 最简单修改意见</h2>
+            <h2>日内交易点评 · {escape(current["version"])} 最简单修改意见</h2>
             <ul>{review_items}</ul>
         </section>
         <div class="knowledge-root">
@@ -3197,7 +3251,7 @@ PAGE_CATALOG = [
     {"一级菜单": "模型构建", "二级菜单": "模型训练", "状态": "已接入", "旧页面": "模型训练", "功能": "训练方向、收益率、校准和解释相关模型。"},
     {"一级菜单": "模型构建", "二级菜单": "模型预测", "状态": "已接入", "旧页面": "模型预测", "功能": "运行模型预测、概率校准、解释和预测回顾。"},
     {"一级菜单": "模型构建", "二级菜单": "数据复盘", "状态": "已接入", "旧页面": "数据复盘 / 因子表现", "功能": "集中看今日模型报告、预测回顾、因子表现。"},
-    {"一级菜单": "知识库", "二级菜单": "做T知识库", "状态": "v1.0", "旧页面": "无", "功能": "用版本化思维导图沉淀做T判断、支撑压力、量能确认和执行纪律。"},
+    {"一级菜单": "知识库", "二级菜单": "做T知识库", "状态": "v2.0", "旧页面": "无", "功能": "用版本化思维导图沉淀做T判断、支撑压力、量能确认、趋势门槛和执行纪律。"},
 ]
 
 

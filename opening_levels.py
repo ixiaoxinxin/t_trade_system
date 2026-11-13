@@ -43,7 +43,7 @@ DEFAULT_CONFIG = {
     "opening_levels": {
         "ai_enabled": True,
         "provider": "deepseek",
-        "prompt_version": "opening-levels-v1.2",
+        "prompt_version": "opening-levels-v2.0",
         "max_ai_stocks": 4,
     },
 }
@@ -287,6 +287,70 @@ def calculate_volume_indicators(
     }
 
 
+def calculate_intraday_trend(minute_df: pd.DataFrame, quote_date: str = "") -> dict[str, Any]:
+    """Classify whether intraday price has stopped falling before a T buyback."""
+    empty = {
+        "trend_state": "数据不足",
+        "slope_pct": 0.0,
+        "vwap_deviation_pct": 0.0,
+        "lower_low": False,
+        "trend_gate": "仅参考",
+    }
+    if minute_df.empty or "datetime" not in minute_df.columns or "close" not in minute_df.columns:
+        return empty
+
+    work = minute_df.copy()
+    work["datetime"] = pd.to_datetime(work["datetime"], errors="coerce")
+    work["close"] = pd.to_numeric(work["close"], errors="coerce")
+    if "volume" in work.columns:
+        work["volume"] = pd.to_numeric(work["volume"], errors="coerce").fillna(0)
+    else:
+        work["volume"] = 0
+    work = work.dropna(subset=["datetime", "close"]).sort_values("datetime")
+    if work.empty:
+        return empty
+
+    requested_date = pd.to_datetime(quote_date, errors="coerce")
+    target_date = requested_date.date() if pd.notna(requested_date) else work["datetime"].dt.date.max()
+    today = work[work["datetime"].dt.date.eq(target_date)].copy()
+    if len(today) < 10:
+        return empty
+
+    recent = today.tail(20)
+    closes = recent["close"].astype(float).tolist()
+    x_mean = (len(closes) - 1) / 2
+    y_mean = sum(closes) / len(closes)
+    denominator = sum((index - x_mean) ** 2 for index in range(len(closes)))
+    slope = sum((index - x_mean) * (value - y_mean) for index, value in enumerate(closes)) / denominator
+    slope_pct = slope / y_mean * 100 if y_mean > 0 else 0.0
+
+    total_volume = float(today["volume"].sum())
+    vwap = float((today["close"] * today["volume"]).sum() / total_volume) if total_volume > 0 else float(today["close"].mean())
+    current = float(today.iloc[-1]["close"])
+    vwap_deviation = (current / vwap - 1) * 100 if vwap > 0 else 0.0
+    previous_low = float(recent.iloc[-10:-5]["close"].min())
+    latest_low = float(recent.iloc[-5:]["close"].min())
+    lower_low = latest_low < previous_low * 0.999
+
+    if current < vwap * 0.995:
+        state = "低位修复" if slope_pct > 0.01 and not lower_low else "下行"
+    elif current >= vwap * 0.998 and slope_pct > 0.01 and not lower_low:
+        state = "回升"
+    elif slope_pct >= -0.005 and not lower_low:
+        state = "止跌"
+    else:
+        state = "震荡"
+
+    gate = "允许低吸确认" if state in {"止跌", "回升"} else "禁止低吸，等待止跌"
+    return {
+        "trend_state": state,
+        "slope_pct": round(slope_pct, 3),
+        "vwap_deviation_pct": round(vwap_deviation, 2),
+        "lower_low": lower_low,
+        "trend_gate": gate,
+    }
+
+
 def build_intraday_levels(
     *,
     current_price: float,
@@ -457,7 +521,7 @@ def call_ai(config: dict, rows: list[dict[str, Any]]) -> tuple[dict[str, str], l
     api_key_env = str(current_provider_config.get("api_key_env", "DEEPSEEK_API_KEY"))
     api_key = os.environ.get(api_key_env, "").strip()
     model = str(current_provider_config.get("model", "deepseek-chat"))
-    prompt_version = str(opening_config.get("prompt_version", "opening-levels-v1.2"))
+    prompt_version = str(opening_config.get("prompt_version", "opening-levels-v2.0"))
     if not api_key:
         return {}, [usage_row(provider, model, prompt_version, 0, 0, 0.0, f"missing_api_key:{api_key_env}")]
 
@@ -466,7 +530,7 @@ def call_ai(config: dict, rows: list[dict[str, Any]]) -> tuple[dict[str, str], l
             "role": "system",
             "content": (
                 "你是A股日内T辅助风控助手。必须交叉核对当前价所处买卖区间、同时段量比RVOL、"
-                "量价方向VDI和支撑压力，只基于给定JSON输出JSON对象。key为股票代码，value为"
+                "量价方向VDI、分时趋势门槛和支撑压力，只基于给定JSON输出JSON对象。key为股票代码，value为"
                 "不超过36个汉字的具体动作与否决条件；量价冲突时优先提示等待，不要编造行情。"
             ),
         },
@@ -602,6 +666,7 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
         atr = calculate_atr(daily_df)
         minute_stats = today_minute_stats(minute_df, quote_date)
         volume_indicators = calculate_volume_indicators(minute_df, daily_df, quote_date)
+        intraday_trend = calculate_intraday_trend(minute_df, quote_date)
         if current_price > 0:
             quote_high = safe_float(quote.get("最高", 0))
             quote_low = safe_float(quote.get("最低", 0))
@@ -657,6 +722,11 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             "量能结论": volume_indicators["volume_label"],
             "量能口径": volume_indicators["volume_basis"],
             "量能样本数": volume_indicators["volume_samples"],
+            "分时趋势": intraday_trend["trend_state"],
+            "趋势斜率": intraday_trend["slope_pct"],
+            "VWAP偏离": intraday_trend["vwap_deviation_pct"],
+            "低点下移": "是" if intraday_trend["lower_low"] else "否",
+            "趋势门槛": intraday_trend["trend_gate"],
             "ATR": round(atr, 3) if atr else "",
             "前15分钟高": round(minute_stats["morning_high"], 3) if minute_stats["morning_high"] else "",
             "前15分钟低": round(minute_stats["morning_low"], 3) if minute_stats["morning_low"] else "",

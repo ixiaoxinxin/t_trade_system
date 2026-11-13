@@ -10,6 +10,7 @@ from opening_levels import (
     action_text,
     build_intraday_levels,
     build_levels,
+    calculate_intraday_trend,
     calculate_volume_indicators,
     resolve_stock,
     today_minute_stats,
@@ -94,6 +95,18 @@ class OpeningLevelsTest(unittest.TestCase):
         self.assertEqual(result["rvol"], 1.5)
         self.assertGreater(result["vdi"], 0.25)
         self.assertEqual(result["volume_label"], "放量承接偏强")
+
+    def test_intraday_trend_blocks_falling_price(self):
+        minute_df = pd.DataFrame({
+            "datetime": pd.date_range("2026-11-12 09:31:00", periods=20, freq="min"),
+            "close": [10.20 - index * 0.01 for index in range(20)],
+            "volume": [100] * 20,
+        })
+
+        result = calculate_intraday_trend(minute_df, "2026-11-12")
+
+        self.assertEqual(result["trend_state"], "下行")
+        self.assertEqual(result["trend_gate"], "禁止低吸，等待止跌")
 
 
 if __name__ == "__main__":
