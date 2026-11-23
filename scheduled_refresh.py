@@ -18,7 +18,7 @@ from sqlite_store import migrate_local_files_to_sqlite
 STATE_FILE = Path("output/scheduled_refresh_status.json")
 LOG_DIR = Path("logs")
 LOCK_FILE = LOG_DIR / "scheduled_refresh.lock"
-CHECK_INTERVAL_SECONDS = 30
+CHECK_INTERVAL_SECONDS = 60
 COMMAND_TIMEOUT_SECONDS = 60 * 45
 
 SCHEDULED_JOBS = [
@@ -411,6 +411,9 @@ def run_job(job: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     state["last_job"] = job["name"]
     state["last_success"] = success
     state["last_error"] = "；".join(error_commands)
+    if success and "opening-levels-live" in job["commands"]:
+        state["last_live_minute"] = finished[:16]
+        state["last_live_refresh_at"] = finished
     state.setdefault("last_runs", {})[key] = today_text()
     state.setdefault("history", []).insert(0, {
         "job_key": key,

@@ -2695,12 +2695,6 @@ def is_intraday_live_window(now: datetime) -> bool:
 @st.fragment(run_every="60s")
 def render_t_mode_live_refresh() -> None:
     now = datetime.now()
-    state = read_scheduled_refresh_state()
-    last_success = str(state.get("last_live_refresh_at", "尚无盘中刷新记录"))
-    if is_intraday_live_window(now):
-        st.caption(f"后台每60秒自动计算；最近完成 {last_success}")
-    else:
-        st.caption(f"当前为非交易时段；最近完成 {last_success}")
 
     def load_live_csv(path: Path) -> pd.DataFrame:
         if not path.exists():
@@ -2713,11 +2707,30 @@ def render_t_mode_live_refresh() -> None:
         except Exception:
             return pd.DataFrame()
 
+    decision_df = load_live_csv(T_MODE_DECISION_FILE)
+    levels_df = load_live_csv(OPENING_LEVELS_FILE)
+    holding_period_df = load_live_csv(HOLDING_PERIOD_ADVICE_FILE)
+    intraday_ds_df = load_live_csv(INTRADAY_DS_ADVICE_FILE)
+
+    def latest_time(frame: pd.DataFrame, *columns: str) -> str:
+        for column in columns:
+            if not frame.empty and column in frame.columns:
+                values = pd.to_datetime(frame[column], errors="coerce").dropna()
+                if not values.empty:
+                    return values.max().strftime("%Y-%m-%d %H:%M:%S")
+        return "等待生成"
+
+    quote_time = latest_time(levels_df, "实时行情时间", "刷新时间")
+    ds_time = latest_time(intraday_ds_df, "生成时间")
+    close_time = latest_time(holding_period_df, "生成时间")
+    prefix = "后台每60秒自动计算" if is_intraday_live_window(now) else "当前为非交易时段"
+    st.caption(f"{prefix}；行情 {quote_time} · 盘中DS {ds_time} · 收盘判断 {close_time}")
+
     render_t_holding_cards(
-        load_live_csv(T_MODE_DECISION_FILE),
-        load_live_csv(OPENING_LEVELS_FILE),
-        load_live_csv(HOLDING_PERIOD_ADVICE_FILE),
-        load_live_csv(INTRADAY_DS_ADVICE_FILE),
+        decision_df,
+        levels_df,
+        holding_period_df,
+        intraday_ds_df,
         view="combined",
     )
 
