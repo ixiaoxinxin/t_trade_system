@@ -40,10 +40,35 @@ COMMANDS = {
         "runner": ("opening_levels", "run_opening_levels"),
         "outputs": ["output/opening_levels.csv", "output/opening_levels.md"],
     },
+    "opening-levels-live": {
+        "description": "静默刷新固定持仓分钟级多周期T区间",
+        "runner": ("opening_levels", "run_opening_levels_live"),
+        "outputs": ["output/opening_levels.csv", "output/opening_levels.md"],
+    },
+    "personal-t-calibration": {
+        "description": "使用闭环交易与DeepSeek生成个人做T校准权重",
+        "runner": ("personal_t_calibration", "run_personal_t_calibration"),
+        "outputs": ["output/personal_t_calibration.json"],
+    },
     "t-mode": {
         "description": "生成固定持仓做T模式决策",
         "runner": ("t_mode_decision", "run_t_mode_decision"),
         "outputs": ["output/t_mode_decision.csv", "output/t_mode_decision.md"],
+    },
+    "holding-period-advice": {
+        "description": "生成固定持仓DeepSeek收盘去留意见",
+        "runner": ("holding_period_advisor", "run_holding_period_advice"),
+        "outputs": ["output/holding_period_advice.csv", "output/holding_period_advice.md"],
+    },
+    "intraday-ds-advice": {
+        "description": "仅在日内T关键状态变化时调用DeepSeek复核动作",
+        "runner": ("intraday_ds_advisor", "run_intraday_ds_advice"),
+        "outputs": ["output/intraday_ds_advice.csv"],
+    },
+    "intraday-ds-force": {
+        "description": "在固定关键时点调用DeepSeek复核全部持仓",
+        "runner": ("intraday_ds_advisor", "run_intraday_ds_forced"),
+        "outputs": ["output/intraday_ds_advice.csv"],
     },
     "metal-macro": {
         "description": "生成金属与利率联动预测",
@@ -212,7 +237,13 @@ def call_runner(command_name: str, max_count: int | None = None, stock_code: str
 
         if command_name == "candidates":
             runner(max_count=max_count)
-        elif command_name in ["model-predict", "probability-predict", "single-stock", "opening-levels"]:
+        elif command_name in [
+            "model-predict",
+            "probability-predict",
+            "single-stock",
+            "opening-levels",
+            "opening-levels-live",
+        ]:
             runner(stock_code=stock_code)
         else:
             runner()
@@ -241,7 +272,7 @@ def call_runner(command_name: str, max_count: int | None = None, stock_code: str
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description=f"A股隔日T选股系统 v{PRODUCT_VERSION} 统一入口",
+        description=f"A股日内T实盘系统 v{PRODUCT_VERSION} 统一入口",
     )
 
     choices = ["pipeline", *COMMANDS.keys()]
@@ -272,7 +303,7 @@ def main() -> int:
 
     steps_to_run = PIPELINE if args.command == "pipeline" else [args.command]
 
-    print(f"A股隔日T选股系统 v{PRODUCT_VERSION}")
+    print(f"A股日内T实盘系统 v{PRODUCT_VERSION}")
     print(f"运行时间：{now_text()}")
     print(f"执行命令：{args.command}")
 

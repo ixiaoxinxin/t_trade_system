@@ -123,6 +123,20 @@ class TradeJournalTest(unittest.TestCase):
                 quantity=100,
             )
 
+    def test_accepts_all_trade_cycle_types(self):
+        for trade_type in ("日内T", "隔日T", "短周期T", "长周期T"):
+            record = build_trade_record(
+                stock_code="600198",
+                stock_name="大唐电信",
+                trade_date="2026-11-16",
+                trade_type=trade_type,
+                direction="买入并卖出",
+                buy_price=10,
+                sell_price=11,
+                quantity=200,
+            )
+            self.assertEqual(record["交易类型"], trade_type)
+
     def test_allows_empty_stock_code_without_saving_as_zero_code(self):
         with TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "trade_records.csv"

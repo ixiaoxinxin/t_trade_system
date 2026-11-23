@@ -28,12 +28,13 @@ SCHEDULED_JOBS = [
         "commands": [
             "market",
             "holdings-refresh",
-            "opening-levels",
-            "t-mode",
+            "opening-levels-live",
             "metal-macro",
             "preopen-predict",
             "holdings-signals",
             "sell",
+            "t-mode",
+            "intraday-ds-force",
         ],
     },
     {
@@ -41,7 +42,7 @@ SCHEDULED_JOBS = [
         "name": "开盘第一轮T区间刷新",
         "commands": [
             "holdings-refresh",
-            "opening-levels",
+            "opening-levels-live",
             "t-mode",
             "holdings-signals",
             "sell",
@@ -57,8 +58,7 @@ SCHEDULED_JOBS = [
             "tail",
             "plan",
             "holdings-refresh",
-            "opening-levels",
-            "t-mode",
+            "opening-levels-live",
             "metal-macro",
             "preopen-predict",
             "holdings-signals",
@@ -67,6 +67,8 @@ SCHEDULED_JOBS = [
             "model-predict",
             "probability-predict",
             "decision-fusion",
+            "t-mode",
+            "intraday-ds-force",
         ],
     },
     {
@@ -74,7 +76,7 @@ SCHEDULED_JOBS = [
         "name": "开盘第二轮T区间刷新",
         "commands": [
             "holdings-refresh",
-            "opening-levels",
+            "opening-levels-live",
             "t-mode",
             "holdings-signals",
             "sell",
@@ -85,7 +87,7 @@ SCHEDULED_JOBS = [
         "name": "早盘确认T区间刷新",
         "commands": [
             "holdings-refresh",
-            "opening-levels",
+            "opening-levels-live",
             "t-mode",
             "holdings-signals",
             "sell",
@@ -97,11 +99,24 @@ SCHEDULED_JOBS = [
         "name": "午前风控T区间刷新",
         "commands": [
             "holdings-refresh",
-            "opening-levels",
+            "opening-levels-live",
             "t-mode",
             "holdings-signals",
             "sell",
             "lunch",
+        ],
+    },
+    {
+        "time": "13:05",
+        "name": "午后开盘关键判断",
+        "commands": [
+            "market",
+            "holdings-refresh",
+            "opening-levels-live",
+            "t-mode",
+            "holdings-signals",
+            "sell",
+            "intraday-ds-force",
         ],
     },
     {
@@ -110,12 +125,13 @@ SCHEDULED_JOBS = [
         "commands": [
             "market",
             "holdings-refresh",
-            "opening-levels",
+            "opening-levels-live",
             "t-mode",
             "holdings-signals",
             "sell",
             "lunch",
             "sector-rotation",
+            "intraday-ds-force",
         ],
     },
     {
@@ -124,7 +140,7 @@ SCHEDULED_JOBS = [
         "commands": [
             "market",
             "holdings-refresh",
-            "opening-levels",
+            "opening-levels-live",
             "t-mode",
             "holdings-signals",
             "sell",
@@ -141,8 +157,7 @@ SCHEDULED_JOBS = [
         "commands": [
             "market",
             "holdings-refresh",
-            "opening-levels",
-            "t-mode",
+            "opening-levels-live",
             "holdings-signals",
             "sell",
             "lunch",
@@ -150,6 +165,22 @@ SCHEDULED_JOBS = [
             "model-predict",
             "probability-predict",
             "decision-fusion",
+            "t-mode",
+            "intraday-ds-force",
+            "holding-period-advice",
+        ],
+    },
+    {
+        "time": "14:50",
+        "name": "收盘去留最终确认",
+        "commands": [
+            "holdings-refresh",
+            "opening-levels-live",
+            "holdings-signals",
+            "sell",
+            "t-mode",
+            "intraday-ds-force",
+            "holding-period-advice",
         ],
     },
     {
@@ -158,20 +189,34 @@ SCHEDULED_JOBS = [
         "commands": [
             "market",
             "holdings-refresh",
-            "opening-levels",
-            "t-mode",
+            "opening-levels-live",
             "holdings-signals",
             "sell",
+            "t-mode",
             "lunch",
             "next-day",
             "sector-rotation",
-            "dataset",
-            "model-predict",
-            "probability-predict",
-            "decision-fusion",
-            "daily-report",
-            "performance-report",
         ],
+    },
+    {
+        "time": "15:05",
+        "name": "收盘训练数据刷新",
+        "commands": ["dataset", "quality"],
+    },
+    {
+        "time": "15:10",
+        "name": "收盘模型自动训练",
+        "commands": ["model-train", "probability-train"],
+    },
+    {
+        "time": "15:15",
+        "name": "收盘模型自动预测",
+        "commands": ["model-predict", "probability-predict", "calibrate-explain", "decision-fusion"],
+    },
+    {
+        "time": "15:20",
+        "name": "收盘模型报告生成",
+        "commands": ["prediction-review", "daily-report", "performance-report"],
     },
 ]
 
@@ -287,7 +332,7 @@ def append_log(message: str) -> None:
         fh.write(message.rstrip() + "\n")
 
 
-def run_main_command(command: str) -> dict[str, Any]:
+def run_main_command(command: str, *, migrate: bool = True) -> dict[str, Any]:
     started = now_text()
     append_log(f"[{started}] start {command}")
 
@@ -309,7 +354,7 @@ def run_main_command(command: str) -> dict[str, Any]:
         if result.stderr:
             append_log(result.stderr[-4000:])
 
-        if success:
+        if success and migrate:
             try:
                 migrate_local_files_to_sqlite()
             except Exception as exc:
@@ -397,6 +442,56 @@ def run_due_jobs(now: datetime | None = None) -> list[dict[str, Any]]:
     return results
 
 
+def is_intraday_live_window(now: datetime) -> bool:
+    if not is_trading_weekday(now):
+        return False
+    current = now.hour * 60 + now.minute
+    return (9 * 60 + 25 <= current <= 11 * 60 + 30) or (13 * 60 <= current <= 15 * 60)
+
+
+def run_intraday_minute_refresh(now: datetime | None = None) -> dict[str, Any] | None:
+    current = now or datetime.now()
+    if not is_intraday_live_window(current):
+        return None
+
+    state = read_state()
+    minute_key = current.strftime("%Y-%m-%d %H:%M")
+    if state.get("running") or state.get("last_live_minute") == minute_key:
+        return None
+
+    started = now_text()
+    state.update({
+        "running": True,
+        "last_started_at": started,
+        "last_job": "分钟级做T与支撑压力刷新",
+        "last_error": "",
+    })
+    write_state(state)
+    from intraday_ds_advisor import key_window_trigger
+
+    ds_command = "intraday-ds-force" if key_window_trigger(current) else "intraday-ds-advice"
+    results = [
+        run_main_command("opening-levels-live", migrate=False),
+        run_main_command("t-mode", migrate=False),
+        run_main_command(ds_command, migrate=False),
+    ]
+    success = all(item["success"] for item in results)
+    finished = now_text()
+    state = read_state()
+    state.update({
+        "running": False,
+        "last_finished_at": finished,
+        "last_job": "分钟级做T与支撑压力刷新",
+        "last_success": success,
+        "last_error": "；".join(item["command"] for item in results if not item["success"]),
+        "last_live_minute": minute_key,
+        "last_live_refresh_at": finished,
+    })
+    write_state(state)
+    append_log(f"[{finished}] live minute refresh success={success}")
+    return {"success": success, "finished_at": finished, "results": results}
+
+
 def daemon_loop() -> None:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     with LOCK_FILE.open("w") as lock_fh:
@@ -408,7 +503,9 @@ def daemon_loop() -> None:
 
         append_log(f"[{now_text()}] scheduled refresh daemon started")
         while True:
-            run_due_jobs()
+            due_results = run_due_jobs()
+            if not due_results:
+                run_intraday_minute_refresh()
             time.sleep(CHECK_INTERVAL_SECONDS)
 
 

@@ -6,11 +6,14 @@ import unittest
 
 import pandas as pd
 
+from commodity_guidance import apply_commodity_guidance, linked_symbols
 from opening_levels import (
     action_text,
     build_intraday_levels,
     build_levels,
     calculate_intraday_trend,
+    calculate_multi_timeframe_levels,
+    calculate_precise_intraday_plan,
     calculate_volume_indicators,
     resolve_stock,
     today_minute_stats,
@@ -18,6 +21,27 @@ from opening_levels import (
 
 
 class OpeningLevelsTest(unittest.TestCase):
+    def test_lithium_holdings_use_lithium_futures(self):
+        self.assertEqual(linked_symbols("002192", "融捷股份", "能源金属"), ["LC0", "XAU"])
+        self.assertEqual(linked_symbols("002497", "雅化集团", "化学制品"), ["LC0", "XAU"])
+        self.assertEqual(linked_symbols("600198", "大唐电信", "通信设备"), [])
+
+    def test_bullish_commodity_only_nudges_stock_zones(self):
+        levels = {"support": 10.0, "pressure": 11.0, "buy_low": 10.0, "buy_high": 10.2, "sell_low": 10.8, "sell_high": 11.0}
+        guidance = {
+            "LC0": {
+                "品种": "碳酸锂期货", "当前价": 90000, "支撑区间": "88000-89000",
+                "压力区间": "90000-91000", "趋势": "偏强", "趋势分": 1, "行情时间": "2026-11-17 10:00:00",
+            }
+        }
+
+        adjusted, meta = apply_commodity_guidance(levels, guidance, ["LC0"])
+
+        self.assertGreater(adjusted["buy_low"], levels["buy_low"])
+        self.assertGreater(adjusted["sell_low"], levels["sell_low"])
+        self.assertEqual(adjusted["support"], levels["support"])
+        self.assertEqual(meta["外部趋势"], "偏强")
+
     def test_build_levels_returns_ordered_ranges(self):
         levels = build_levels(
             previous_close=20,
@@ -80,6 +104,10 @@ class OpeningLevelsTest(unittest.TestCase):
         self.assertEqual(code, "000725")
         self.assertEqual(name, "京东方A")
 
+        code, name = resolve_stock("华友钴业")
+        self.assertEqual(code, "603799")
+        self.assertEqual(name, "华友钴业")
+
     def test_volume_indicators_compare_same_time_and_direction(self):
         minute_df = pd.DataFrame({
             "datetime": pd.to_datetime([
@@ -107,6 +135,89 @@ class OpeningLevelsTest(unittest.TestCase):
 
         self.assertEqual(result["trend_state"], "下行")
         self.assertEqual(result["trend_gate"], "禁止低吸，等待止跌")
+
+    def test_multi_timeframe_levels_combine_short_and_structural_windows(self):
+        closes = [10.00 + index * 0.01 for index in range(30)]
+        minute_df = pd.DataFrame({
+            "datetime": pd.date_range("2026-11-17 09:31:00", periods=30, freq="min"),
+            "close": closes,
+            "high": [value + 0.01 for value in closes],
+            "low": [value - 0.01 for value in closes],
+            "volume": [100 + index * 2 for index in range(30)],
+        })
+        day_levels = build_intraday_levels(
+            current_price=closes[-1],
+            day_high=max(closes) + 0.01,
+            day_low=min(closes) - 0.01,
+            recent_high=max(closes[-20:]) + 0.01,
+            recent_low=min(closes[-20:]) - 0.01,
+            minute_vwap=sum(closes) / len(closes),
+            atr=0.4,
+        )
+
+        result = calculate_multi_timeframe_levels(
+            minute_df,
+            "2026-11-17",
+            closes[-1],
+            0.4,
+            day_levels,
+        )
+
+        self.assertEqual(result["多周期结论"], "多周期偏强")
+        self.assertEqual(result["周期一致性"], "3/3")
+        self.assertIn("-", result["5分钟买进区间"])
+        self.assertLess(result["levels"]["buy_high"], result["levels"]["sell_low"])
+
+    def test_precise_plan_returns_short_lived_ordered_zones(self):
+        closes = [10.00 + (index % 8) * 0.01 for index in range(40)]
+        minute_df = pd.DataFrame({
+            "datetime": pd.date_range("2026-11-23 09:31:00", periods=40, freq="min"),
+            "close": closes,
+            "high": [value + 0.02 for value in closes],
+            "low": [value - 0.02 for value in closes],
+            "volume": [100 + (index % 5) * 20 for index in range(40)],
+        })
+        levels = {
+            "support": 9.95, "pressure": 10.15,
+            "buy_low": 9.96, "buy_high": 9.99,
+            "sell_low": 10.12, "sell_high": 10.16,
+        }
+        adjusted, meta = calculate_precise_intraday_plan(
+            minute_df, "2026-11-23", closes[-1], levels,
+            {"rvol": 1.0, "vdi": 0.0},
+            {"trend_state": "震荡"},
+            {"多周期结论": "周期分歧"},
+            {"median_cost_pct": 0.20},
+        )
+
+        self.assertLess(adjusted["buy_high"], adjusted["sell_low"])
+        self.assertEqual(meta["有效分钟"], 2)
+        self.assertIn(meta["日内路径建议"], {"先买后卖", "先卖后买"})
+        self.assertIn("%", f"{meta['闭环概率']}%")
+
+    def test_precise_plan_rejects_space_below_cost(self):
+        closes = [5.00 + (index % 2) * 0.01 for index in range(20)]
+        minute_df = pd.DataFrame({
+            "datetime": pd.date_range("2026-11-23 10:00:00", periods=20, freq="min"),
+            "close": closes,
+            "high": [value + 0.005 for value in closes],
+            "low": [value - 0.005 for value in closes],
+            "volume": [100] * 20,
+        })
+        levels = {
+            "support": 4.99, "pressure": 5.02,
+            "buy_low": 4.99, "buy_high": 5.00,
+            "sell_low": 5.01, "sell_high": 5.02,
+        }
+        _, meta = calculate_precise_intraday_plan(
+            minute_df, "2026-11-23", closes[-1], levels,
+            {"rvol": 1.0, "vdi": 0.0},
+            {"trend_state": "震荡"},
+            {"多周期结论": "周期分歧"},
+            {"median_cost_pct": 0.80},
+        )
+
+        self.assertTrue(meta["执行状态"].startswith("不做T"))
 
 
 if __name__ == "__main__":

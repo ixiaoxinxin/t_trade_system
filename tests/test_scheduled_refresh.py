@@ -6,6 +6,7 @@ import unittest
 from datetime import datetime
 from unittest.mock import patch
 
+from intraday_ds_advisor import key_window_trigger
 from scheduled_refresh import SCHEDULED_JOBS, default_state, due_jobs, job_key, recover_interrupted_state
 
 
@@ -15,12 +16,21 @@ class ScheduledRefreshTest(unittest.TestCase):
 
         self.assertEqual(
             schedule_times,
-            ["09:25", "09:33", "09:39", "09:40", "10:00", "10:50", "13:30", "14:00", "14:30", "15:00"],
+            ["09:25", "09:33", "09:39", "09:40", "10:00", "10:50", "13:05", "13:30", "14:00", "14:30", "14:50", "15:00", "15:05", "15:10", "15:15", "15:20"],
         )
 
     def test_schedule_refreshes_opening_levels(self):
-        for job in SCHEDULED_JOBS:
-            self.assertIn("opening-levels", job["commands"])
+        for job in [item for item in SCHEDULED_JOBS if item["time"] <= "15:00"]:
+            self.assertIn("opening-levels-live", job["commands"])
+
+    def test_close_workflow_trains_predicts_and_reports(self):
+        jobs = {job["time"]: job["commands"] for job in SCHEDULED_JOBS}
+        self.assertEqual(jobs["15:05"], ["dataset", "quality"])
+        self.assertEqual(jobs["15:10"], ["model-train", "probability-train"])
+        self.assertIn("holding-period-advice", jobs["14:30"])
+        self.assertIn("holding-period-advice", jobs["14:50"])
+        self.assertNotIn("holding-period-advice", jobs["15:15"])
+        self.assertEqual(jobs["15:20"], ["prediction-review", "daily-report", "performance-report"])
 
     def test_due_jobs_runs_missed_jobs_once_per_day(self):
         state = default_state()
@@ -28,12 +38,19 @@ class ScheduledRefreshTest(unittest.TestCase):
 
         jobs = due_jobs(state, current)
 
-        self.assertEqual([job["time"] for job in jobs], ["09:25", "09:33", "09:39", "09:40", "10:00", "10:50", "13:30", "14:00"])
+        self.assertEqual([job["time"] for job in jobs], ["09:25", "09:33", "09:39", "09:40", "10:00", "10:50", "13:05", "13:30", "14:00"])
 
         state["last_runs"][job_key(jobs[0])] = "2026-08-25"
         jobs_after_first_run = due_jobs(state, current)
 
-        self.assertEqual([job["time"] for job in jobs_after_first_run], ["09:33", "09:39", "09:40", "10:00", "10:50", "13:30", "14:00"])
+        self.assertEqual([job["time"] for job in jobs_after_first_run], ["09:33", "09:39", "09:40", "10:00", "10:50", "13:05", "13:30", "14:00"])
+
+    def test_ds_key_windows_cover_fifteen_minutes_before_and_after(self):
+        self.assertTrue(key_window_trigger(datetime(2026, 11, 23, 12, 50)))
+        self.assertTrue(key_window_trigger(datetime(2026, 11, 23, 13, 5)))
+        self.assertTrue(key_window_trigger(datetime(2026, 11, 23, 13, 45)))
+        self.assertTrue(key_window_trigger(datetime(2026, 11, 23, 15, 5)))
+        self.assertEqual(key_window_trigger(datetime(2026, 11, 23, 12, 49)), "")
 
     def test_auction_job_is_due_after_0925(self):
         state = default_state()

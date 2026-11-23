@@ -104,6 +104,8 @@ def trade_summary(trade_df: pd.DataFrame, code: str, name: str) -> dict[str, Any
     )
     code_mask = work.get("股票代码", pd.Series([""] * len(work), index=work.index)).astype(str).eq(normalize_code(code))
     matched = work[name_mask | code_mask].copy()
+    if "交易类型" in matched.columns:
+        matched = matched[matched["交易类型"].astype(str).eq("日内T")].copy()
     if matched.empty:
         return {"历史T次数": 0, "历史T胜率": 0.0, "历史T均收益率": 0.0}
     profit = pd.to_numeric(matched.get("到手利润", 0), errors="coerce").fillna(0)
@@ -132,6 +134,17 @@ def decision_from_row(row: pd.Series, context: dict[str, str], history: dict[str
     trend_state = first_text(row, ["分时趋势"], "数据不足")
     trend_gate = first_text(row, ["趋势门槛"], "仅参考")
     vwap_deviation = safe_float(row.get("VWAP偏离", 0))
+    minute_impulse = first_text(row, ["1分钟状态"], "数据不足")
+    minute_change = safe_float(row.get("1分钟涨跌", 0))
+    multi_timeframe = first_text(row, ["多周期结论"], "数据不足")
+    timeframe_consistency = first_text(row, ["周期一致性"], "0/3")
+    multi_timeframe_hint = first_text(row, ["综合执行提示"], "")
+    precise_path = first_text(row, ["日内路径建议"], "")
+    precise_status = first_text(row, ["执行状态"], "")
+    cycle_probability = safe_float(row.get("闭环概率", 0))
+    net_space = safe_float(row.get("预计净空间", 0))
+    valid_until = first_text(row, ["有效至"], "-")
+    three_minute_confirmation = first_text(row, ["3分钟确认"], "数据不足")
 
     data_status = "正常"
     if current_price <= 0 or buy_low <= 0 or buy_high <= 0 or sell_low <= 0:
@@ -152,6 +165,11 @@ def decision_from_row(row: pd.Series, context: dict[str, str], history: dict[str
             "分时趋势": trend_state,
             "趋势门槛": trend_gate,
             "VWAP偏离": vwap_deviation,
+            "1分钟状态": minute_impulse,
+            "1分钟涨跌": minute_change,
+            "多周期结论": multi_timeframe,
+            "周期一致性": timeframe_consistency,
+            "综合执行提示": multi_timeframe_hint,
         }
 
     hard_exit = sell_signal in {"止损", "清仓"}
@@ -181,7 +199,16 @@ def decision_from_row(row: pd.Series, context: dict[str, str], history: dict[str
     near_buy = current_price <= buy_high * 1.005
     near_pressure = pressure > 0 and current_price >= pressure * 0.985
     trend_blocks_buy = near_buy and trend_state in {"下行", "低位修复"}
-    if not hard_exit and trend_blocks_buy:
+    timeframe_blocks_buy = near_buy and (minute_impulse == "急跌" or multi_timeframe == "多周期偏弱")
+    if not hard_exit and timeframe_blocks_buy:
+        mode, strength = "不做T", "强"
+        trigger = multi_timeframe_hint or "短周期仍偏弱，等待5分钟止跌确认"
+        reason = f"{minute_impulse}/{multi_timeframe}，当前综合买区暂时失效。"
+    elif not hard_exit and near_pressure and minute_impulse == "急拉" and multi_timeframe == "多周期偏强":
+        mode, strength = "不做T", "中"
+        trigger = "急拉时不机械卖出，等5分钟确认能否站稳压力位"
+        reason = "1分钟急拉且多周期偏强，先防止按旧压力位卖飞。"
+    elif not hard_exit and trend_blocks_buy:
         mode, strength = "不做T", "强"
         trigger = f"分时仍为{trend_state}，等待止跌并重新站稳短线结构"
         reason = f"价格进入买区但分时趋势为{trend_state}，禁止下跌途中低吸。"
@@ -212,6 +239,17 @@ def decision_from_row(row: pd.Series, context: dict[str, str], history: dict[str
         strength = "中"
         reason += " 该股历史T胜率偏低，强度下调。"
 
+    if not hard_exit and precise_status:
+        if precise_status.startswith("不做T"):
+            mode, strength = "不做T", "强"
+            trigger = precise_status
+            reason = f"闭环概率{cycle_probability:.1f}%，预计净空间{net_space:.2f}%，当前不满足日内闭环条件。"
+        elif precise_path in {"先买后卖", "先卖后买"}:
+            mode = precise_path
+            strength = "强" if cycle_probability >= 70 else "中"
+            trigger = f"{precise_status}；区间有效至{valid_until}"
+            reason = f"正确顺序闭环概率{cycle_probability:.1f}%，预计净空间{net_space:.2f}%，{three_minute_confirmation}。"
+
     action_direction = 1 if mode == "先买再卖" else -1 if mode == "先卖再买" else 0
     volume_confirmation = 50 + 50 * vdi * action_direction if action_direction else 50
     volume_confirmation = round(min(100.0, max(0.0, volume_confirmation)), 1)
@@ -232,6 +270,11 @@ def decision_from_row(row: pd.Series, context: dict[str, str], history: dict[str
         "分时趋势": trend_state,
         "趋势门槛": trend_gate,
         "VWAP偏离": vwap_deviation,
+        "1分钟状态": minute_impulse,
+        "1分钟涨跌": minute_change,
+        "多周期结论": multi_timeframe,
+        "周期一致性": timeframe_consistency,
+        "综合执行提示": multi_timeframe_hint,
     }
 
 
@@ -269,6 +312,8 @@ def build_t_mode_decisions(
             "股票名称": name,
             "推荐模式": decision["推荐模式"],
             "推荐强度": decision["推荐强度"],
+            "日内路径": decision["推荐模式"],
+            "执行置信度": f"{safe_float(row.get('闭环概率', 0)):.0f}%" if safe_float(row.get("闭环概率", 0)) > 0 else decision["推荐强度"],
             "模式短句": decision["模式短句"],
             "买入区间": row.get("买进区间", row.get("买点区间", "")),
             "卖出区间": row.get("卖出区间", ""),
@@ -284,6 +329,23 @@ def build_t_mode_decisions(
             "分时趋势": decision["分时趋势"],
             "趋势门槛": decision["趋势门槛"],
             "VWAP偏离": decision["VWAP偏离"],
+            "1分钟状态": decision["1分钟状态"],
+            "1分钟涨跌": decision["1分钟涨跌"],
+            "多周期结论": decision["多周期结论"],
+            "周期一致性": decision["周期一致性"],
+            "综合执行提示": decision["综合执行提示"],
+            "执行状态": first_text(row, ["执行状态"], ""),
+            "闭环概率": safe_float(row.get("闭环概率", 0)),
+            "预计净空间": safe_float(row.get("预计净空间", 0)),
+            "最低毛价差": safe_float(row.get("最低毛价差", 0)),
+            "有效至": first_text(row, ["有效至"], "-"),
+            "盘中阶段": first_text(row, ["盘中阶段"], ""),
+            "3分钟确认": first_text(row, ["3分钟确认"], ""),
+            "成交密集价": first_float(row, ["成交密集价"]),
+            "动态VWAP": first_float(row, ["动态VWAP"]),
+            "5分钟趋势": first_text(row, ["5分钟趋势"], "数据不足"),
+            "15分钟趋势": first_text(row, ["15分钟趋势"], "数据不足"),
+            "30分钟趋势": first_text(row, ["30分钟趋势"], "数据不足"),
             "当前价": first_float(row, ["当前价", "参考价", "集合竞价价"]),
             "支撑位": first_float(row, ["支撑位", "买点下限"]),
             "压力位": first_float(row, ["压力位", "买点上限"]),
@@ -303,11 +365,11 @@ def build_t_mode_decisions(
 
 def write_report(df: pd.DataFrame) -> None:
     lines = [
-        "# 做T模式决策",
+        "# 日内T执行决策",
         "",
         f"- 生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-        "- 用途：固定持仓先判断今天适合先买再卖、先卖再买，还是不做T。",
-        "- 口径：开盘T区间 + 固定持仓买卖点 + 市场环境 + 历史真实交易。",
+        "- 用途：固定持仓先判断日内适合先买再卖、先卖再买、等待，还是不做T。",
+        "- 口径：当日T区间 + 分时量价 + 市场环境 + 历史日内T交易；新增T仓默认当日闭环。",
         "",
     ]
     if df.empty:

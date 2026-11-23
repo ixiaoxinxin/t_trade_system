@@ -1,10 +1,11 @@
 # app.py
 # -*- coding: utf-8 -*-
 
-"""A股隔日T选股系统 Streamlit 页面入口。"""
+"""A股日内T实盘系统 Streamlit 页面入口。"""
 
 from pathlib import Path
 from html import escape
+from datetime import datetime
 import os
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from common import normalize_code, safe_float
 from scheduled_refresh import read_state as read_scheduled_refresh_state
 from sqlite_store import load_dataframe, load_document, migrate_local_files_to_sqlite
 from trade_journal import (
+    TRADE_TYPE_OPTIONS,
     append_trade_record,
     build_trade_record,
     calculate_commission,
@@ -84,6 +86,8 @@ OPENING_LEVELS_FILE = Path("output/opening_levels.csv")
 OPENING_LEVELS_MD_FILE = Path("output/opening_levels.md")
 T_MODE_DECISION_FILE = Path("output/t_mode_decision.csv")
 T_MODE_DECISION_MD_FILE = Path("output/t_mode_decision.md")
+HOLDING_PERIOD_ADVICE_FILE = Path("output/holding_period_advice.csv")
+INTRADAY_DS_ADVICE_FILE = Path("output/intraday_ds_advice.csv")
 METAL_MACRO_FILE = Path("output/metal_macro_snapshot.csv")
 METAL_MACRO_MD_FILE = Path("output/metal_macro_report.md")
 PREOPEN_PREDICTION_FILE = Path("output/preopen_prediction.csv")
@@ -95,7 +99,7 @@ PERFORMANCE_REPORT_MD_FILE = Path("output/performance_report.md")
 
 
 st.set_page_config(
-    page_title="A股隔日T选股系统",
+    page_title="A股日内T实盘系统",
     layout="wide"
 )
 
@@ -1058,7 +1062,7 @@ def build_personal_trade_feedback(trade_record_df: pd.DataFrame) -> pd.DataFrame
                     "反馈项": "真实交易样本",
                     "当前数据": "0 笔",
                     "结论": "样本不足",
-                    "系统用途": "先记录日内T/隔日T闭环交易，暂不参与个性化校准。",
+                    "系统用途": "先记录不同周期的T交易闭环，暂不参与个性化校准。",
                 }
             ]
         )
@@ -1083,6 +1087,8 @@ def build_personal_trade_feedback(trade_record_df: pd.DataFrame) -> pd.DataFrame
     trade_type_series = df.get("交易类型", pd.Series(index=df.index, dtype=str)).astype(str)
     intraday_count = int(trade_type_series.eq("日内T").sum())
     overnight_count = int(trade_type_series.eq("隔日T").sum())
+    short_cycle_count = int(trade_type_series.eq("短周期T").sum())
+    long_cycle_count = int(trade_type_series.eq("长周期T").sum())
 
     if closed_count < 10:
         sample_status = "只做记录"
@@ -1119,9 +1125,12 @@ def build_personal_trade_feedback(trade_record_df: pd.DataFrame) -> pd.DataFrame
             },
             {
                 "反馈项": "交易类型",
-                "当前数据": f"日内T {intraday_count} 笔，隔日T {overnight_count} 笔",
+                "当前数据": (
+                    f"日内T {intraday_count} 笔，隔日T {overnight_count} 笔，"
+                    f"短周期T {short_cycle_count} 笔，长周期T {long_cycle_count} 笔"
+                ),
                 "结论": "样本分层",
-                "系统用途": "后续分别校准日内T和隔日T，不混用两种交易节奏。",
+                "系统用途": "按完成交易所跨交易日数量分层校准，不混用不同交易节奏。",
             },
         ]
     )
@@ -1250,7 +1259,10 @@ st.divider()
 
 def render_trade_record_panel() -> None:
     st.subheader("交易记录")
-    st.caption("只记录日内T / 隔日T。佣金按招行证券万2.5、单笔最低5元；卖出另扣印花税。")
+    st.caption(
+        "交易类型：同日为日内T，相邻交易日为隔日T，间隔2-5个交易日为短周期T，"
+        "超过5个交易日为长周期T。佣金按招行证券万2.5、单笔最低5元；卖出另扣印花税。"
+    )
 
     name_code_map = build_stock_name_code_map(
         final_df,
@@ -1269,7 +1281,7 @@ def render_trade_record_panel() -> None:
             trade_date = st.date_input("交易日期")
 
         with row1_col2:
-            trade_type = st.selectbox("交易类型", ["隔日T", "日内T"])
+            trade_type = st.selectbox("交易类型", TRADE_TYPE_OPTIONS)
 
         with row1_col3:
             stock_name = st.text_input("股票名称", placeholder="例如 天齐锂业")
@@ -1364,7 +1376,7 @@ def render_trade_record_summary() -> None:
     current_trade_df = load_trade_records(TRADE_RECORD_FILE)
 
     if current_trade_df.empty:
-        st.info("暂无交易记录，先保存一笔日内T或隔日T。")
+        st.info("暂无交易记录，先保存一笔T交易。")
         return
 
     open_position_count = int(current_trade_df["闭环状态"].astype(str).eq("未闭环").sum())
@@ -1445,7 +1457,7 @@ def render_trade_record_editor(current_trade_df: pd.DataFrame) -> None:
             [str(value) for value in editable_df["交易日期"].dropna().unique() if str(value).strip()],
             reverse=True,
         )
-        type_options = ["全部", "日内T", "隔日T"]
+        type_options = ["全部", *TRADE_TYPE_OPTIONS]
 
         with filter_col1:
             selected_date_filter = st.selectbox("按日期筛选", date_options, key="edit_filter_date")
@@ -1497,7 +1509,7 @@ def render_trade_record_editor(current_trade_df: pd.DataFrame) -> None:
         recorded_at_value = pd.to_datetime(selected_row.get("记录时间", ""), errors="coerce")
         recorded_at = recorded_at_value.to_pydatetime() if not pd.isna(recorded_at_value) else None
 
-        trade_type_options = ["隔日T", "日内T"]
+        trade_type_options = list(TRADE_TYPE_OPTIONS)
         direction_options = ["买入并卖出", "买入", "卖出"]
         strategy_options = ["系统候选", "手动观察", "盘中机会", "复盘补录"]
         followed_options = ["是", "否", "部分执行", "未记录"]
@@ -2027,32 +2039,8 @@ def render_dataset_metrics(
 
 def render_model_training_panel() -> None:
     st.subheader("模型训练")
-    st.caption("先保存训练数据，再训练方向模型和收益目标模型。这里主要看样本量、标签覆盖和评估报告。")
-    st.markdown(
-        "操作顺序：保存训练数据 → 训练方向模型 → 训练收益目标概率 → 生成校准与解释 → 生成预测回顾。"
-    )
-
-    train_col1, train_col2, train_col3, train_col4, train_col5 = st.columns(5)
-
-    with train_col1:
-        if st.button("训练方向模型", width="stretch"):
-            run_main_command_and_refresh("model-train")
-
-    with train_col2:
-        if st.button("训练收益目标概率模型", width="stretch"):
-            run_main_command_and_refresh("probability-train")
-
-    with train_col3:
-        if st.button("生成校准与解释", width="stretch"):
-            run_main_command_and_refresh("calibrate-explain")
-
-    with train_col4:
-        if st.button("生成预测回顾", width="stretch"):
-            run_main_command_and_refresh("prediction-review")
-
-    with train_col5:
-        if st.button("生成今日报告", width="stretch"):
-            run_main_command_and_refresh("daily-report")
+    st.caption("交易日收盘后自动完成数据整理、模型训练和报告生成；本页只展示最新有效报告。")
+    st.info("自动流程：15:05 数据质量 → 15:10 模型训练 → 15:15 模型预测 → 15:20 生成报告。")
 
     (
         dataset_samples_df,
@@ -2078,54 +2066,42 @@ def render_model_training_panel() -> None:
         with st.expander("展开数据集质量报告", expanded=False):
             st.markdown(dataset_quality_md)
     else:
-        st.warning("暂无数据集质量报告，请点击【保存训练数据】。")
+        st.warning("暂无数据集质量报告，请等待收盘自动任务。")
 
     if model_evaluation_md:
         with st.expander("展开方向模型评估报告", expanded=False):
             st.markdown(model_evaluation_md)
     else:
-        st.info("暂无方向模型评估报告，请先点击【训练方向模型】。")
+        st.info("暂无方向模型评估报告，请等待收盘自动训练。")
 
     if profit_probability_evaluation_md:
         with st.expander("展开收益目标概率评估报告", expanded=False):
             st.markdown(profit_probability_evaluation_md)
     else:
-        st.info("暂无收益目标概率评估报告，请先点击【训练收益目标概率模型】。")
+        st.info("暂无收益目标概率评估报告，请等待收盘自动训练。")
 
     if calibration_report_md:
         with st.expander("展开概率校准与解释报告", expanded=False):
             st.markdown(calibration_report_md)
     else:
-        st.info("暂无概率校准与解释报告，请先点击【生成校准与解释】。")
+        st.info("暂无概率校准与解释报告，请等待收盘自动预测。")
 
     if prediction_review_report_md:
         with st.expander("展开预测回顾与模型评分报告", expanded=False):
             st.markdown(prediction_review_report_md)
     else:
-        st.info("暂无预测回顾报告，请先点击【生成预测回顾】。")
+        st.info("暂无预测回顾报告，请等待收盘自动报告。")
 
     if daily_model_report_md:
         with st.expander("展开今日模型与预测复盘报告", expanded=True):
             st.markdown(daily_model_report_md)
     else:
-        st.info("暂无今日模型报告，请先点击【生成今日报告】。")
-
-    show_table("样本主表预览", dataset_samples_df.head(20))
-
+        st.info("暂无今日模型报告，请等待15:20自动生成。")
 
 def render_model_prediction_panel() -> None:
     st.subheader("模型预测")
-    st.caption("生成候选股票的上涨概率、收益目标概率和止损概率。这里只做辅助排序，最终操作仍看明日计划、规则评分和卖点信号。")
-
-    predict_col1, predict_col2 = st.columns(2)
-
-    with predict_col1:
-        if st.button("生成方向预测", width="stretch"):
-            run_main_command_and_refresh("model-predict")
-
-    with predict_col2:
-        if st.button("生成收益目标概率", width="stretch"):
-            run_main_command_and_refresh("probability-predict")
+    st.caption("收盘后自动生成方向、收益目标和止损概率；本页只展示最新预测报告，不再手动运行模型。")
+    st.info("自动预测时间：交易日15:15；15:20生成预测回顾和模型评分。")
 
     (
         dataset_samples_df,
@@ -2462,6 +2438,8 @@ def render_opening_levels_panel() -> None:
 def render_t_holding_cards(
     decision_df: pd.DataFrame,
     levels_df: pd.DataFrame,
+    holding_period_df: pd.DataFrame | None = None,
+    intraday_ds_df: pd.DataFrame | None = None,
     view: str = "t-mode",
 ) -> None:
     """完整展示固定持仓操作信息，避免宽表横向滚动。"""
@@ -2494,16 +2472,18 @@ def render_t_holding_cards(
         st.caption("完整展示全部固定持仓；支撑、压力和买卖区间均使用当日行情。")
     else:
         st.subheader("固定持仓当日T计划")
-        st.caption("完整展示全部固定持仓；先看做T模式，再按当日买卖区间执行。")
+        st.caption("默认只展示执行结论；计算过程收进“查看计算依据”。")
 
     cards = []
     holding_items = list(fixed_holding_name_map().items())
     for code, configured_name in holding_items:
         decision = latest_row(decision_df, code)
         levels = latest_row(levels_df, code)
+        holding_period = latest_row(holding_period_df if holding_period_df is not None else pd.DataFrame(), code)
+        intraday_ds = latest_row(intraday_ds_df if intraday_ds_df is not None else pd.DataFrame(), code)
         name = value(decision, "股票名称", default=value(levels, "股票名称", default=configured_name))
-        mode = value(decision, "推荐模式", default="待刷新")
-        strength = value(decision, "推荐强度", default="-")
+        mode = value(decision, "日内路径", "推荐模式", default="待刷新")
+        strength = value(decision, "执行置信度", "推荐强度", default="-")
         current_price = value(decision, "当前价", default=value(levels, "当前价"))
         support = value(levels, "支撑位", default=value(decision, "支撑位", "风险线"))
         pressure = value(levels, "压力位", default=value(decision, "压力位"))
@@ -2523,16 +2503,71 @@ def render_t_holding_cards(
         trend_state = value(decision, "分时趋势", default=value(levels, "分时趋势", default="数据不足"))
         trend_gate = value(decision, "趋势门槛", default=value(levels, "趋势门槛", default="仅参考"))
         vwap_deviation = value(decision, "VWAP偏离", default=value(levels, "VWAP偏离"))
+        one_minute_state = value(decision, "1分钟状态", default=value(levels, "1分钟状态", default="数据不足"))
+        one_minute_change = safe_float(
+            decision.get("1分钟涨跌", levels.get("1分钟涨跌", 0)),
+        )
+        multi_timeframe = value(decision, "多周期结论", default=value(levels, "多周期结论", default="数据不足"))
+        timeframe_consistency = value(decision, "周期一致性", default=value(levels, "周期一致性", default="0/3"))
+        five_trend = value(decision, "5分钟趋势", default=value(levels, "5分钟趋势", default="数据不足"))
+        fifteen_trend = value(decision, "15分钟趋势", default=value(levels, "15分钟趋势", default="数据不足"))
+        thirty_trend = value(decision, "30分钟趋势", default=value(levels, "30分钟趋势", default="数据不足"))
+        minute_time = value(levels, "分钟最新时间", default=quote_time)
+        linked_commodity = value(levels, "关联品种", default="无")
+        commodity_trend = value(levels, "外部趋势", default="不适用")
+        commodity_range = value(levels, "外部价格区间", default="")
+        commodity_guidance = value(levels, "外部指导", default="")
+        commodity_adjustment = value(levels, "外部区间修正", default="0.00%")
+        commodity_time = value(levels, "外部行情时间", default="")
+        execution_state = value(decision, "执行状态", default=value(levels, "执行状态", default="等待刷新"))
+        cycle_probability = value(decision, "闭环概率", default=value(levels, "闭环概率", default="0"))
+        net_space = value(decision, "预计净空间", default=value(levels, "预计净空间", default="0"))
+        valid_until = value(decision, "有效至", default=value(levels, "有效至", default="-"))
+        session_name = value(decision, "盘中阶段", default=value(levels, "盘中阶段", default="-"))
+        three_minute_confirmation = value(decision, "3分钟确认", default=value(levels, "3分钟确认", default="-"))
+        close_opinion = value(holding_period, "收盘去留意见", default="待14:30生成")
+        close_confidence = value(holding_period, "DS置信度", default="-")
+        close_reason = value(holding_period, "DS理由", "规则否决条件", default="新增T仓默认日内闭环")
+        close_deadline = value(holding_period, "最晚退出", default="当日")
+        ds_now_action = value(intraday_ds, "当下建议", default="")
+        ds_now_reason = value(intraday_ds, "关键原因", default="")
+        ds_now_confidence = value(intraday_ds, "DS置信度", default="-")
+        ds_now_time = value(intraday_ds, "生成时间", default="")
         rvol_text = f"{rvol}x" if rvol != "-" else "-"
         weight_text = f"{volume_weight}%" if volume_weight != "-" else "-"
         vwap_text = f"{vwap_deviation}%" if vwap_deviation != "-" else "-"
+
+        if execution_state.startswith("不做T") or mode == "不做T":
+            fallback_now = "现在不操作"
+        elif execution_state.startswith("等待"):
+            fallback_now = "先等确认"
+        elif mode == "先卖后买":
+            fallback_now = f"到 {sell_range} 卖，回落 {buy_range} 买回"
+        elif mode == "先买后卖":
+            fallback_now = f"到 {buy_range} 买，反弹 {sell_range} 卖"
+        else:
+            fallback_now = "现在不操作"
+        ds_time = pd.to_datetime(ds_now_time, errors="coerce")
+        ds_is_today = pd.notna(ds_time) and ds_time.date() == datetime.now().date()
+        now_action = ds_now_action if ds_is_today and ds_now_action not in {"", "-"} else fallback_now
+
+        close_time = pd.to_datetime(value(holding_period, "生成时间", default=""), errors="coerce")
+        close_is_today = pd.notna(close_time) and close_time.date() == datetime.now().date()
+        if not close_is_today:
+            overnight_action = "等待14:30判断"
+        elif close_opinion == "允许隔日观察":
+            overnight_action = "可以隔夜，明日14:00前再判断"
+        elif close_opinion == "长周期观察":
+            overnight_action = "可以继续持有，5个交易日内再判断"
+        else:
+            overnight_action = "不隔夜，今天收盘前处理"
 
         if view == "support":
             summary = f"<span>当前价<strong>{safe_text(current_price)}</strong></span><span>操作<strong>{safe_text(operation)}</strong></span>"
             key_levels = f"<span>支撑位<strong>{safe_text(support)}</strong></span><span>压力位<strong>{safe_text(pressure)}</strong></span>"
             advice = ai_text
         elif view == "combined":
-            summary = f"<span>当前价<strong>{safe_text(current_price)}</strong></span><span>做T模式<strong>{safe_text(mode)}</strong></span><span>强度<strong>{safe_text(strength)}</strong></span>"
+            summary = f"<span>当前价<strong>{safe_text(current_price)}</strong></span><span>日内路径<strong>{safe_text(mode)}</strong></span><span>执行置信度<strong>{safe_text(strength)}</strong></span>"
             key_levels = (
                 f"<span>支撑位<strong>{safe_text(support)}</strong></span>"
                 f"<span>压力位<strong>{safe_text(pressure)}</strong></span>"
@@ -2540,45 +2575,108 @@ def render_t_holding_cards(
             )
             advice = trigger
         else:
-            summary = f"<span>当前价<strong>{safe_text(current_price)}</strong></span><span>做T模式<strong>{safe_text(mode)}</strong></span><span>强度<strong>{safe_text(strength)}</strong></span>"
+            summary = f"<span>当前价<strong>{safe_text(current_price)}</strong></span><span>日内路径<strong>{safe_text(mode)}</strong></span><span>执行置信度<strong>{safe_text(strength)}</strong></span>"
             key_levels = f"<span>风险线<strong>{safe_text(risk_line)}</strong></span>"
             advice = trigger
 
+        commodity_html = ""
+        commodity_detail = ""
+        if linked_commodity not in {"无", "-"}:
+            commodity_html = (
+                '<div class="holding-commodity">'
+                f'<div><b>外部指导</b><strong>{safe_text(linked_commodity)} · {safe_text(commodity_trend)}</strong></div>'
+                f'<p>{safe_text(commodity_guidance)}</p>'
+                '</div>'
+            )
+            commodity_detail = (
+                f'<p><b>外部价格区间：</b>{safe_text(commodity_range)}</p>'
+                f'<p><b>区间修正：</b>{safe_text(commodity_adjustment)} · <b>行情时间：</b>{safe_text(commodity_time)}</p>'
+            )
+
         cards.append(
             '<article class="holding-card">'
-            f'<h4>{safe_text(name)} <small>{safe_text(code)}</small></h4>'
+            f'<h4>{safe_text(name)} <small>{safe_text(code)} · 当前 {safe_text(current_price)}</small></h4>'
+            f'<div class="holding-now"><b>现在</b><strong>{safe_text(now_action)}</strong></div>'
+            '<div class="holding-keydata">'
+            f'<span><b>买点</b><strong>{safe_text(buy_range)}</strong></span>'
+            f'<span><b>卖点</b><strong>{safe_text(sell_range)}</strong></span>'
+            f'<span><b>支撑</b><strong>{safe_text(support)}</strong></span>'
+            f'<span><b>压力</b><strong>{safe_text(pressure)}</strong></span>'
+            '</div>'
+            f'<div class="holding-overnight"><b>收盘</b><strong>{safe_text(overnight_action)}</strong></div>'
+            '<details class="holding-details"><summary>查看依据</summary>'
             f'<div class="holding-summary">{summary}</div>'
-            f'<div class="holding-zones"><span>买入区间<strong>{safe_text(buy_range)}</strong></span><span>卖出区间<strong>{safe_text(sell_range)}</strong></span></div>'
+            f'<div class="holding-zones"><span>可信买点区间<strong>{safe_text(buy_range)}</strong></span><span>可信卖点区间<strong>{safe_text(sell_range)}</strong></span></div>'
             f'<div class="holding-levels">{key_levels}</div>'
-            f'<div class="holding-volume"><span>分时趋势<strong>{safe_text(trend_state)}</strong></span><span>趋势门槛<strong>{safe_text(trend_gate)}</strong></span><span>VWAP偏离<strong>{safe_text(vwap_text)}</strong></span><span>同时段量比<strong>{safe_text(rvol_text)}</strong></span><span>量价方向<strong>{safe_text(vdi)}</strong></span><span>量能权重<strong>{safe_text(weight_text)}</strong></span><span>动作确认分<strong>{safe_text(volume_confirmation)}</strong></span><span>量能结论<strong>{safe_text(volume_label)}</strong></span></div>'
-            f'<div class="holding-advice">{safe_text(advice)}</div>'
-            f'<footer>{safe_text(basis)} · 行情时间 {safe_text(quote_time)}</footer>'
+            f'<div class="holding-results"><span>执行状态<strong>{safe_text(execution_state)}</strong></span><span>闭环概率<strong>{safe_text(cycle_probability)}%</strong></span><span>预计净空间<strong>{safe_text(net_space)}%</strong></span><span>有效至<strong>{safe_text(valid_until)}</strong></span></div>'
+            f'<p><b>盘中DS：</b>{safe_text(ds_now_reason)} · 置信度{safe_text(ds_now_confidence)} · {safe_text(ds_now_time)}</p>'
+            f'<p><b>收盘DS：</b>{safe_text(close_reason)} · 置信度{safe_text(close_confidence)} · 最晚退出{safe_text(close_deadline)}</p>'
+            f'{commodity_html}'
+            '<div class="holding-timeframes">'
+            f'<span><b>1分钟</b><strong>{safe_text(one_minute_state)} {one_minute_change:+.2f}%</strong></span>'
+            f'<span><b>5分钟</b><strong>{safe_text(five_trend)}</strong></span>'
+            f'<span><b>15分钟</b><strong>{safe_text(fifteen_trend)}</strong></span>'
+            f'<span><b>30分钟</b><strong>{safe_text(thirty_trend)}</strong></span>'
+            '</div>'
+            f'<div class="holding-volume"><span>分时趋势<strong>{safe_text(trend_state)}</strong></span><span>趋势门槛<strong>{safe_text(trend_gate)}</strong></span><span>一致性<strong>{safe_text(timeframe_consistency)}</strong></span><span>VWAP偏离<strong>{safe_text(vwap_text)}</strong></span><span>同时段量比<strong>{safe_text(rvol_text)}</strong></span><span>量价方向<strong>{safe_text(vdi)}</strong></span><span>量能权重<strong>{safe_text(weight_text)}</strong></span><span>动作确认分<strong>{safe_text(volume_confirmation)}</strong></span></div>'
+            f'<p><b>盘中阶段：</b>{safe_text(session_name)} · <b>3分钟确认：</b>{safe_text(three_minute_confirmation)} · <b>分时结论：</b>{safe_text(multi_timeframe)} · <b>量能：</b>{safe_text(volume_label)}</p>'
+            f'{commodity_detail}'
+            f'<p>{safe_text(basis)} · 分钟线 {safe_text(minute_time)} · 报价 {safe_text(quote_time)}</p>'
+            '</details>'
             '</article>'
         )
 
     st.markdown(
         """
         <style>
-        .holding-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:22px; width:100%; }
-        .holding-card { border:1px solid rgba(148,163,184,.42); border-radius:8px; padding:28px; min-width:0; min-height:390px; background:rgba(17,24,39,.2); }
-        .holding-card h4 { font-size:30px; line-height:1.2; margin:0 0 22px; letter-spacing:0; }
-        .holding-card h4 small { color:#9ca3af; font-size:18px; font-weight:500; }
-        .holding-summary,.holding-zones,.holding-levels,.holding-volume { display:flex; flex-wrap:wrap; gap:18px 38px; margin:16px 0; }
-        .holding-summary span,.holding-zones span,.holding-levels span,.holding-volume span { color:#a8afb9; font-size:17px; line-height:1.35; }
-        .holding-summary strong,.holding-zones strong,.holding-levels strong,.holding-volume strong { color:#f3f4f6; display:block; font-size:22px; line-height:1.35; margin-top:5px; }
-        .holding-summary strong { font-size:32px; }
+        .holding-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; width:100%; }
+        .holding-card { border:1px solid rgba(148,163,184,.42); border-radius:8px; padding:20px; min-width:0; background:rgba(17,24,39,.2); }
+        .holding-card h4 { font-size:25px; line-height:1.2; margin:0 0 14px; letter-spacing:0; }
+        .holding-card h4 small { color:#9ca3af; font-size:16px; font-weight:500; }
+        .holding-now,.holding-overnight { border-radius:6px; padding:14px 16px; margin:10px 0; }
+        .holding-now { background:rgba(43,105,163,.24); border-left:4px solid #3b82f6; }
+        .holding-overnight { background:rgba(30,64,175,.10); border:1px solid rgba(96,165,250,.28); }
+        .holding-now b,.holding-overnight b { color:#9ca3af; display:block; font-size:14px; margin-bottom:4px; }
+        .holding-now strong,.holding-overnight strong { color:#f3f4f6; display:block; font-size:21px; line-height:1.4; }
+        .holding-keydata { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; padding:13px 0; border-top:1px solid rgba(148,163,184,.2); border-bottom:1px solid rgba(148,163,184,.2); }
+        .holding-keydata span { min-width:0; }
+        .holding-keydata b { color:#9ca3af; display:block; font-size:14px; margin-bottom:4px; }
+        .holding-keydata strong { color:#f3f4f6; display:block; font-size:18px; line-height:1.35; overflow-wrap:anywhere; }
+        .holding-summary,.holding-zones,.holding-levels,.holding-volume,.holding-results { display:flex; flex-wrap:wrap; gap:12px 30px; margin:12px 0; }
+        .holding-summary span,.holding-zones span,.holding-levels span,.holding-volume span,.holding-results span { color:#a8afb9; font-size:15px; line-height:1.35; }
+        .holding-summary strong,.holding-zones strong,.holding-levels strong,.holding-volume strong,.holding-results strong { color:#f3f4f6; display:block; font-size:19px; line-height:1.35; margin-top:3px; }
+        .holding-summary strong { font-size:26px; }
+        .holding-results { background:rgba(43,105,163,.13); padding:10px 12px; border-radius:6px; }
+        .holding-levels { border:1px solid rgba(148,163,184,.24); padding:9px 12px; border-radius:6px; }
+        .holding-close { border:1px solid rgba(96,165,250,.28); border-radius:6px; padding:10px 12px; margin:12px 0; background:rgba(30,64,175,.10); }
+        .holding-close b { color:#bfdbfe; font-size:16px; margin-right:14px; }
+        .holding-close span { color:#9ca3af; font-size:14px; }
+        .holding-close p { color:#d1d5db; font-size:14px; line-height:1.45; margin:6px 0 0; }
+        .holding-timeframes { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; margin:20px 0; }
+        .holding-timeframes span { background:rgba(31,41,55,.68); border-radius:6px; padding:13px; min-width:0; }
+        .holding-timeframes b { color:#a8afb9; display:block; font-size:15px; margin-bottom:6px; }
+        .holding-timeframes strong { color:#f3f4f6; display:block; font-size:18px; line-height:1.35; }
+        .holding-timeframes small { color:#a8afb9; display:block; font-size:14px; line-height:1.5; margin-top:7px; overflow-wrap:anywhere; }
         .holding-volume { border-top:1px solid rgba(148,163,184,.25); padding-top:16px; }
-        .holding-advice { background:rgba(43,105,163,.24); border-left:4px solid #3b82f6; padding:15px 17px; margin-top:18px; font-size:18px; line-height:1.55; overflow-wrap:anywhere; }
-        .holding-card footer { color:#939aa5; font-size:15px; line-height:1.45; margin-top:16px; overflow-wrap:anywhere; }
+        .holding-commodity { border:1px solid rgba(234,179,8,.32); background:rgba(113,63,18,.14); border-radius:6px; padding:10px 12px; margin:12px 0; }
+        .holding-commodity div { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px 20px; }
+        .holding-commodity b { color:#d1d5db; font-size:16px; }
+        .holding-commodity strong { color:#facc15; font-size:18px; }
+        .holding-commodity p { color:#e5e7eb; font-size:15px; line-height:1.45; margin:6px 0 0; }
+        .holding-advice { background:rgba(43,105,163,.24); border-left:4px solid #3b82f6; padding:12px 14px; margin-top:12px; font-size:16px; line-height:1.5; overflow-wrap:anywhere; }
+        .holding-details { border-top:1px solid rgba(148,163,184,.25); margin-top:14px; padding-top:10px; color:#9ca3af; }
+        .holding-details summary { cursor:pointer; font-size:14px; font-weight:600; }
+        .holding-details p { font-size:13px; line-height:1.5; margin:8px 0; overflow-wrap:anywhere; }
         @media (max-width:1100px) {
             .holding-grid { grid-template-columns:minmax(0,1fr); }
-            .holding-card { min-height:0; }
         }
         @media (max-width:700px) {
             .holding-grid { gap:14px; }
-            .holding-card { padding:20px; }
-            .holding-card h4 { font-size:25px; }
-            .holding-summary strong { font-size:27px; }
+            .holding-card { padding:16px; }
+            .holding-card h4 { font-size:23px; }
+            .holding-summary strong { font-size:24px; }
+            .holding-keydata { grid-template-columns:repeat(2,minmax(0,1fr)); }
+            .holding-timeframes { grid-template-columns:repeat(2,minmax(0,1fr)); }
         }
         </style>
         <section class="holding-grid">
@@ -2587,9 +2685,46 @@ def render_t_holding_cards(
     )
 
 
+def is_intraday_live_window(now: datetime) -> bool:
+    if now.weekday() >= 5:
+        return False
+    current = now.hour * 60 + now.minute
+    return (9 * 60 + 25 <= current <= 11 * 60 + 30) or (13 * 60 <= current <= 15 * 60)
+
+
+@st.fragment(run_every="60s")
+def render_t_mode_live_refresh() -> None:
+    now = datetime.now()
+    state = read_scheduled_refresh_state()
+    last_success = str(state.get("last_live_refresh_at", "尚无盘中刷新记录"))
+    if is_intraday_live_window(now):
+        st.caption(f"后台每60秒自动计算；最近完成 {last_success}")
+    else:
+        st.caption(f"当前为非交易时段；最近完成 {last_success}")
+
+    def load_live_csv(path: Path) -> pd.DataFrame:
+        if not path.exists():
+            return pd.DataFrame()
+        try:
+            frame = pd.read_csv(path, dtype={"股票代码": str})
+            if "股票代码" in frame.columns:
+                frame["股票代码"] = frame["股票代码"].astype(str).str.zfill(6)
+            return frame
+        except Exception:
+            return pd.DataFrame()
+
+    render_t_holding_cards(
+        load_live_csv(T_MODE_DECISION_FILE),
+        load_live_csv(OPENING_LEVELS_FILE),
+        load_live_csv(HOLDING_PERIOD_ADVICE_FILE),
+        load_live_csv(INTRADAY_DS_ADVICE_FILE),
+        view="combined",
+    )
+
+
 def render_t_mode_panel() -> None:
     st.title("日内交易 > 做T判断与支撑压力")
-    st.caption("先看量价确认后的做T模式，再按当日支撑、压力和买卖区间执行。")
+    st.caption("交易时段每60秒自动刷新并重新计算；1/5/15/30分钟只用于确认方向，页面最终只给一组可信买卖区间。")
     st.markdown(
         """
         <style>
@@ -2610,19 +2745,22 @@ def render_t_mode_panel() -> None:
         unsafe_allow_html=True,
     )
 
-    if st.button("刷新做T判断与支撑压力", key="refresh_t_mode_and_levels", width="stretch"):
-        run_main_commands_and_refresh(
-            ["opening-levels", "t-mode"],
-            "当日支撑压力与做T模式刷新",
-        )
+    if st.button("立即刷新做T判断与支撑压力", key="manual_live_t_mode_refresh", width="stretch"):
+        with st.spinner("正在获取最新分时行情并重新计算..."):
+            opening_ok, _, opening_error = run_command(["main.py", "opening-levels-live"])
+            t_mode_ok, _, t_mode_error = run_command(["main.py", "t-mode"]) if opening_ok else (False, "", "")
+            if opening_ok and t_mode_ok:
+                run_command(["main.py", "intraday-ds-advice"])
+        if opening_ok and t_mode_ok:
+            st.success("手动刷新完成，下面卡片已使用最新结果。")
+        else:
+            error = opening_error or t_mode_error or "刷新失败"
+            st.warning(f"手动刷新失败：{error[-180:]}")
+
+    render_t_mode_live_refresh()
 
     if t_mode_decision_df.empty and opening_levels_df.empty:
         st.info("暂无做T模式，请先刷新开盘T区间和持仓买卖点。")
-    render_t_holding_cards(
-        t_mode_decision_df,
-        opening_levels_df,
-        view="combined",
-    )
 
     if t_mode_decision_md:
         with st.expander("展开做T模式报告", expanded=False):
@@ -3441,7 +3579,7 @@ selected_meta = PAGE_META.get(selected_page, {})
 
 standalone_pages = {"做T判断与支撑压力", "做T知识库"}
 if selected_page not in standalone_pages:
-    st.title("A股隔日T选股系统")
+    st.title("A股日内T实盘系统")
     st.caption("按实盘操作顺序重组：数据前瞻 → 准备工作 → 日内交易 → 隔日持仓 → 交易记录 → 模型构建。")
     render_scheduled_refresh_status()
     show_top_metrics(

@@ -9,7 +9,7 @@ from metal_macro_engine import build_metal_macro_snapshot
 from performance_report import append_ds_rows, fallback_performance_ds_analysis, summarize_system, summarize_trades
 from preopen_predictor import classify_opening, fallback_preopen_ds_analysis
 from sector_rotation import classify_rotation, fallback_sector_ds_analysis
-from t_mode_decision import build_t_mode_decisions, parse_price_range
+from t_mode_decision import build_t_mode_decisions, parse_price_range, trade_summary
 
 
 class V4EngineTest(unittest.TestCase):
@@ -38,6 +38,16 @@ class V4EngineTest(unittest.TestCase):
             pd.DataFrame(),
         )
         self.assertEqual(decisions.iloc[0]["推荐模式"], "先卖再买")
+        self.assertEqual(decisions.iloc[0]["日内路径"], "先卖再买")
+
+    def test_t_mode_history_only_uses_intraday_trades(self):
+        trades = pd.DataFrame([
+            {"股票代码": "002213", "股票名称": "大为股份", "交易类型": "日内T", "到手利润": 80, "收益率": 1.0},
+            {"股票代码": "002213", "股票名称": "大为股份", "交易类型": "隔日T", "到手利润": 300, "收益率": 4.0},
+        ])
+        summary = trade_summary(trades, "002213", "大为股份")
+        self.assertEqual(summary["历史T次数"], 1)
+        self.assertEqual(summary["历史T均收益率"], 1.0)
 
     def test_t_mode_prefers_buy_first_inside_buy_zone(self):
         opening = pd.DataFrame([
@@ -115,6 +125,34 @@ class V4EngineTest(unittest.TestCase):
 
         self.assertEqual(decisions.iloc[0]["推荐模式"], "不做T")
         self.assertIn("下跌途中低吸", decisions.iloc[0]["一句话理由"])
+
+    def test_t_mode_invalidates_buy_zone_on_one_minute_drop(self):
+        opening = pd.DataFrame([{
+            "股票代码": "600096",
+            "股票名称": "云天化",
+            "买进区间": "26.10-26.15",
+            "卖出区间": "26.31-26.34",
+            "当前价": 26.14,
+            "支撑位": 26.12,
+            "压力位": 26.30,
+            "分时趋势": "震荡",
+            "1分钟状态": "急跌",
+            "1分钟涨跌": -0.38,
+            "多周期结论": "周期分歧",
+            "周期一致性": "1/3",
+            "综合执行提示": "1分钟急跌，原买区暂缓，等待5分钟止跌确认",
+        }])
+
+        decisions = build_t_mode_decisions(
+            opening,
+            pd.DataFrame(),
+            pd.DataFrame([{"市场环境": "正常", "风险等级": "中低"}]),
+            pd.DataFrame(),
+            pd.DataFrame(),
+        )
+
+        self.assertEqual(decisions.iloc[0]["推荐模式"], "不做T")
+        self.assertIn("暂时失效", decisions.iloc[0]["一句话理由"])
 
     def test_metal_macro_missing_data_is_explicit(self):
         df = build_metal_macro_snapshot(pd.DataFrame())

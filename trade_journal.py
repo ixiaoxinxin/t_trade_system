@@ -40,7 +40,8 @@ TRADE_RECORD_COLUMNS = [
     "备注",
 ]
 
-ALLOWED_TRADE_TYPES = {"日内T", "隔日T"}
+TRADE_TYPE_OPTIONS = ("日内T", "隔日T", "短周期T", "长周期T")
+ALLOWED_TRADE_TYPES = set(TRADE_TYPE_OPTIONS)
 ALLOWED_DIRECTIONS = {"买入", "卖出", "买入并卖出"}
 COMMISSION_RATE = 0.00025
 MIN_COMMISSION = 5.0
@@ -385,7 +386,7 @@ def build_trade_record(
         raise ValueError("股票名称不能为空")
 
     if trade_type_text not in ALLOWED_TRADE_TYPES:
-        raise ValueError("交易类型只能是日内T或隔日T")
+        raise ValueError("交易类型只能是日内T、隔日T、短周期T或长周期T")
 
     if direction_text not in ALLOWED_DIRECTIONS:
         raise ValueError("方向只能是买入、卖出或买入并卖出")

@@ -8,17 +8,19 @@ import re
 import time
 import urllib.request
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
 from common import load_yaml_config, normalize_code, safe_float
+from commodity_guidance import apply_commodity_guidance, linked_symbols, load_commodity_guidance, load_sector_map
 from data_provider import get_all_stocks, get_stock_daily, get_stock_minute, get_stock_realtime_quote
 from fixed_holdings import FIXED_HOLDINGS
 from llm_labeler import load_local_env
 from mobile_push import build_mobile_opening_levels_html, send_pushplus_message
+from personal_t_calibration import apply_personal_calibration, load_personal_profile
 
 
 OUTPUT_CSV = Path("output/opening_levels.csv")
@@ -360,11 +362,17 @@ def build_intraday_levels(
     recent_low: float,
     minute_vwap: float,
     atr: float = 0.0,
+    minimum_range_pct: float = 0.008,
+    atr_weight: float = 0.12,
 ) -> dict[str, float]:
     if current_price <= 0 or day_high <= 0 or day_low <= 0:
         return {key: 0.0 for key in ["support", "pressure", "buy_low", "buy_high", "sell_low", "sell_high"]}
 
-    intraday_range = max(day_high - day_low, current_price * 0.008, atr * 0.12)
+    intraday_range = max(
+        day_high - day_low,
+        current_price * minimum_range_pct,
+        atr * atr_weight,
+    )
     support_candidates = [
         value for value in [day_low, recent_low, minute_vwap - intraday_range * 0.12]
         if 0 < value <= current_price
@@ -400,10 +408,468 @@ def build_intraday_levels(
     }
 
 
+def calculate_multi_timeframe_levels(
+    minute_df: pd.DataFrame,
+    quote_date: str,
+    current_price: float,
+    atr: float,
+    day_levels: dict[str, float],
+) -> dict[str, Any]:
+    """Build 1-minute impulse plus 5/15/30-minute execution zones."""
+    empty = {
+        "1分钟涨跌": 0.0,
+        "1分钟状态": "数据不足",
+        "5分钟趋势": "数据不足",
+        "5分钟买进区间": "",
+        "5分钟卖出区间": "",
+        "15分钟趋势": "数据不足",
+        "15分钟买进区间": "",
+        "15分钟卖出区间": "",
+        "30分钟趋势": "数据不足",
+        "30分钟买进区间": "",
+        "30分钟卖出区间": "",
+        "周期一致性": "0/3",
+        "多周期结论": "数据不足",
+        "综合执行提示": "等待分钟行情",
+        "分钟最新时间": "",
+        "levels": day_levels,
+    }
+    if minute_df.empty or "datetime" not in minute_df.columns or "close" not in minute_df.columns:
+        return empty
+
+    work = minute_df.copy()
+    work["datetime"] = pd.to_datetime(work["datetime"], errors="coerce")
+    for column in ["open", "high", "low", "close", "volume"]:
+        if column in work.columns:
+            work[column] = pd.to_numeric(work[column], errors="coerce")
+    work = work.dropna(subset=["datetime", "close"]).sort_values("datetime")
+    if work.empty:
+        return empty
+
+    requested_date = pd.to_datetime(quote_date, errors="coerce")
+    target_date = requested_date.date() if pd.notna(requested_date) else work["datetime"].dt.date.max()
+    today = work[work["datetime"].dt.date.eq(target_date)].copy()
+    if today.empty:
+        return empty
+
+    current = current_price if current_price > 0 else safe_float(today.iloc[-1].get("close", 0))
+    if current <= 0:
+        return empty
+
+    one_minute_change = 0.0
+    if len(today) >= 2:
+        previous = safe_float(today.iloc[-2].get("close", 0))
+        one_minute_change = (current / previous - 1) * 100 if previous > 0 else 0.0
+    recent_returns = today["close"].pct_change().abs().dropna().tail(30) * 100
+    typical_move = safe_float(recent_returns.median()) if not recent_returns.empty else 0.0
+    impulse_threshold = max(0.12, min(0.45, typical_move * 1.8))
+    if one_minute_change >= impulse_threshold:
+        impulse = "急拉"
+    elif one_minute_change <= -impulse_threshold:
+        impulse = "急跌"
+    else:
+        impulse = "平稳"
+
+    specs = [
+        ("5分钟", 5, 0.35, 0.0025, 0.03, 0.12),
+        ("15分钟", 15, 0.30, 0.0040, 0.05, 0.20),
+        ("30分钟", 30, 0.20, 0.0060, 0.08, 0.30),
+    ]
+    horizon_rows: list[dict[str, Any]] = []
+    for label, rows, weight, min_range, horizon_atr_weight, direction_threshold in specs:
+        window = today.tail(min(rows, len(today))).copy()
+        if len(window) < 2:
+            continue
+        high_col = "high" if "high" in window.columns else "close"
+        low_col = "low" if "low" in window.columns else "close"
+        high = safe_float(window[high_col].max())
+        low = safe_float(window[low_col].min())
+        volume = (
+            pd.to_numeric(window["volume"], errors="coerce").fillna(0)
+            if "volume" in window.columns
+            else pd.Series(0.0, index=window.index)
+        )
+        vwap = safe_float(window["close"].mean())
+        if float(volume.sum()) > 0:
+            vwap = safe_float((window["close"] * volume).sum() / volume.sum())
+        first_price = safe_float(window.iloc[0].get("close", 0))
+        change_pct = (current / first_price - 1) * 100 if first_price > 0 else 0.0
+        if change_pct >= direction_threshold:
+            direction = "偏强"
+        elif change_pct <= -direction_threshold:
+            direction = "偏弱"
+        else:
+            direction = "震荡"
+        levels = build_intraday_levels(
+            current_price=current,
+            day_high=max(high, current),
+            day_low=min(low, current),
+            recent_high=high,
+            recent_low=low,
+            minute_vwap=vwap or current,
+            atr=atr,
+            minimum_range_pct=min_range,
+            atr_weight=horizon_atr_weight,
+        )
+        horizon_rows.append({
+            "label": label,
+            "weight": weight,
+            "direction": direction,
+            "change_pct": round(change_pct, 2),
+            "levels": levels,
+        })
+
+    if not horizon_rows:
+        empty["1分钟涨跌"] = round(one_minute_change, 2)
+        empty["1分钟状态"] = impulse
+        empty["分钟最新时间"] = str(today["datetime"].max())
+        return empty
+
+    weighted_rows = horizon_rows + [{"weight": 0.15, "levels": day_levels}]
+    composite: dict[str, float] = {}
+    for key in ["support", "pressure"]:
+        values = [
+            (safe_float(item["levels"].get(key, 0)), safe_float(item.get("weight", 0)))
+            for item in weighted_rows
+            if safe_float(item["levels"].get(key, 0)) > 0
+        ]
+        total_weight = sum(weight for _, weight in values)
+        composite[key] = round(sum(value * weight for value, weight in values) / total_weight, 2) if total_weight else 0.0
+
+    # Execution zones use the median of 5/15/30-minute ranges. This keeps one
+    # outlier timeframe from dragging the actionable zone away from consensus.
+    for key in ["buy_low", "buy_high", "sell_low", "sell_high"]:
+        values = [
+            safe_float(item["levels"].get(key, 0))
+            for item in horizon_rows
+            if safe_float(item["levels"].get(key, 0)) > 0
+        ]
+        composite[key] = round(float(pd.Series(values).median()), 2) if values else safe_float(day_levels.get(key, 0))
+
+    minimum_spread = max(0.01, current * 0.004)
+    if composite["sell_low"] <= composite["buy_high"]:
+        composite["sell_low"] = round(composite["buy_high"] + minimum_spread, 2)
+    if composite["sell_high"] <= composite["sell_low"]:
+        composite["sell_high"] = round(composite["sell_low"] + 0.01, 2)
+
+    strong_count = sum(item["direction"] == "偏强" for item in horizon_rows)
+    weak_count = sum(item["direction"] == "偏弱" for item in horizon_rows)
+    dominant_count = max(strong_count, weak_count)
+    if strong_count >= 2:
+        conclusion = "多周期偏强"
+    elif weak_count >= 2:
+        conclusion = "多周期偏弱"
+    else:
+        conclusion = "周期分歧"
+
+    if impulse == "急跌":
+        execution = "1分钟急跌，原买区暂缓，等待5分钟止跌确认"
+    elif impulse == "急拉":
+        execution = "1分钟急拉，不追价；观察5分钟能否站稳压力位"
+    elif conclusion == "多周期偏弱":
+        execution = "5/15/30分钟偏弱，买区仅观察，不提前接"
+    elif conclusion == "多周期偏强":
+        execution = "多周期偏强，回踩综合买区且1分钟不急跌再执行"
+    else:
+        execution = "各周期方向分歧，只按综合区间边缘小仓确认"
+
+    result = empty.copy()
+    result.update({
+        "1分钟涨跌": round(one_minute_change, 2),
+        "1分钟状态": impulse,
+        "周期一致性": f"{dominant_count}/3",
+        "多周期结论": conclusion,
+        "综合执行提示": execution,
+        "分钟最新时间": str(today["datetime"].max()),
+        "levels": composite,
+    })
+    for item in horizon_rows:
+        label = item["label"]
+        levels = item["levels"]
+        result[f"{label}趋势"] = f"{item['direction']} {item['change_pct']:+.2f}%"
+        result[f"{label}买进区间"] = f"{levels['buy_low']}-{levels['buy_high']}"
+        result[f"{label}卖出区间"] = f"{levels['sell_low']}-{levels['sell_high']}"
+    return result
+
+
+def _quantile(values: list[float], q: float, default: float = 0.0) -> float:
+    clean = sorted(float(value) for value in values if pd.notna(value) and float(value) >= 0)
+    if not clean:
+        return default
+    position = (len(clean) - 1) * min(1.0, max(0.0, q))
+    lower = int(position)
+    upper = min(lower + 1, len(clean) - 1)
+    fraction = position - lower
+    return clean[lower] * (1 - fraction) + clean[upper] * fraction
+
+
+def _session_plan(latest: pd.Timestamp) -> dict[str, Any]:
+    minute = latest.hour * 60 + latest.minute
+    if minute < 10 * 60:
+        return {"name": "开盘确认", "windows": [3, 5, 10], "cycle_minutes": 20}
+    if minute < 11 * 60 + 30:
+        return {"name": "上午盘中", "windows": [5, 10, 20], "cycle_minutes": 30}
+    if minute < 14 * 60 + 30:
+        return {"name": "午后盘中", "windows": [5, 15, 30], "cycle_minutes": 30}
+    return {"name": "尾盘闭环", "windows": [3, 5, 10], "cycle_minutes": 15}
+
+
+def _volume_profile(window: pd.DataFrame, current_price: float) -> dict[str, float]:
+    if window.empty or current_price <= 0:
+        return {"poc": current_price, "val": current_price, "vah": current_price}
+    typical = (
+        pd.to_numeric(window.get("high", window["close"]), errors="coerce").fillna(window["close"])
+        + pd.to_numeric(window.get("low", window["close"]), errors="coerce").fillna(window["close"])
+        + pd.to_numeric(window["close"], errors="coerce")
+    ) / 3
+    volume_source = window["volume"] if "volume" in window.columns else pd.Series(1.0, index=window.index)
+    volume = pd.to_numeric(volume_source, errors="coerce").fillna(0)
+    if float(volume.sum()) <= 0:
+        volume = pd.Series(1.0, index=window.index)
+    bin_size = max(0.01, round(current_price * 0.0005, 2))
+    bins = (typical / bin_size).round() * bin_size
+    profile = pd.DataFrame({"price": bins, "volume": volume}).groupby("price")["volume"].sum().sort_index()
+    if profile.empty:
+        return {"poc": current_price, "val": current_price, "vah": current_price}
+    poc = float(profile.idxmax())
+    selected: list[float] = []
+    accumulated = 0.0
+    target = float(profile.sum()) * 0.70
+    for price, size in profile.sort_values(ascending=False).items():
+        selected.append(float(price))
+        accumulated += float(size)
+        if accumulated >= target:
+            break
+    return {"poc": round(poc, 2), "val": round(min(selected), 2), "vah": round(max(selected), 2)}
+
+
+def _three_minute_confirmation(today: pd.DataFrame) -> dict[str, bool | str]:
+    if len(today) < 3:
+        return {"buy": False, "sell": False, "label": "分钟数据不足"}
+    recent = today.tail(3)
+    close = pd.to_numeric(recent["close"], errors="coerce").tolist()
+    high = pd.to_numeric(recent.get("high", recent["close"]), errors="coerce").tolist()
+    low = pd.to_numeric(recent.get("low", recent["close"]), errors="coerce").tolist()
+    buy = close[-1] > close[-2] and low[-1] >= min(low[:-1])
+    sell = close[-1] < close[-2] and high[-1] <= max(high[:-1])
+    label = "止跌确认" if buy else "滞涨确认" if sell else "等待3分钟确认"
+    return {"buy": buy, "sell": sell, "label": label}
+
+
+def _historical_cycle_probability(
+    work: pd.DataFrame,
+    target_date: Any,
+    latest: pd.Timestamp,
+    path: str,
+    target_spread_pct: float,
+    horizon: int,
+) -> tuple[float, int]:
+    if work.empty or target_spread_pct <= 0:
+        return 0.0, 0
+    successes: list[bool] = []
+    target_clock = latest.hour * 60 + latest.minute
+    for day, group in work.groupby(work["datetime"].dt.date):
+        if day >= target_date:
+            continue
+        group = group.sort_values("datetime").reset_index(drop=True)
+        clocks = group["datetime"].dt.hour * 60 + group["datetime"].dt.minute
+        eligible = group[(clocks - target_clock).abs().le(20)]
+        if eligible.empty:
+            continue
+        start_idx = int((clocks - target_clock).abs().idxmin())
+        window = group.iloc[start_idx:start_idx + horizon + 1].copy()
+        if len(window) < max(5, horizon // 2):
+            continue
+        start = safe_float(window.iloc[0].get("close", 0))
+        highs = pd.to_numeric(window.get("high", window["close"]), errors="coerce").tolist()
+        lows = pd.to_numeric(window.get("low", window["close"]), errors="coerce").tolist()
+        best = 0.0
+        if start > 0:
+            if path == "先卖后买":
+                for index in range(len(window) - 1):
+                    best = max(best, (highs[index] - min(lows[index + 1:])) / start * 100)
+            else:
+                for index in range(len(window) - 1):
+                    best = max(best, (max(highs[index + 1:]) - lows[index]) / start * 100)
+        successes.append(best >= target_spread_pct)
+    if not successes:
+        return 0.0, 0
+    return sum(successes) / len(successes), len(successes)
+
+
+def calculate_precise_intraday_plan(
+    minute_df: pd.DataFrame,
+    quote_date: str,
+    current_price: float,
+    levels: dict[str, float],
+    volume_indicators: dict[str, Any],
+    intraday_trend: dict[str, Any],
+    multi_timeframe: dict[str, Any],
+    trade_summary: dict[str, Any],
+) -> tuple[dict[str, float], dict[str, Any]]:
+    """Convert broad technical levels into a short-lived, cost-aware intraday T plan."""
+    fallback = {
+        "日内路径建议": "不做T",
+        "执行状态": "不做T：分钟数据不足",
+        "闭环概率": 0.0,
+        "预计净空间": 0.0,
+        "最低毛价差": 0.0,
+        "有效至": "-",
+        "有效分钟": 2,
+        "盘中阶段": "等待行情",
+        "3分钟确认": "分钟数据不足",
+        "成交密集价": "-",
+        "成交密集下沿": "-",
+        "成交密集上沿": "-",
+        "动态VWAP": "-",
+        "闭环样本数": 0,
+    }
+    if minute_df.empty or current_price <= 0 or "datetime" not in minute_df.columns:
+        return levels, fallback
+
+    work = minute_df.copy()
+    work["datetime"] = pd.to_datetime(work["datetime"], errors="coerce")
+    for column in ["open", "high", "low", "close", "volume"]:
+        if column in work.columns:
+            work[column] = pd.to_numeric(work[column], errors="coerce")
+    work = work.dropna(subset=["datetime", "close"]).sort_values("datetime")
+    requested = pd.to_datetime(quote_date, errors="coerce")
+    target_date = requested.date() if pd.notna(requested) else work["datetime"].dt.date.max()
+    today = work[work["datetime"].dt.date.eq(target_date)].copy()
+    if len(today) < 3:
+        return levels, fallback
+
+    latest = today["datetime"].max()
+    session = _session_plan(latest)
+    recent = today.tail(30).copy()
+    volume = pd.to_numeric(recent.get("volume", 1), errors="coerce").fillna(0)
+    rolling_vwap = safe_float((recent["close"] * volume).sum() / volume.sum()) if float(volume.sum()) > 0 else safe_float(recent["close"].mean())
+    sigma_pct = safe_float(recent["close"].pct_change().dropna().std() * 100)
+    profile = _volume_profile(recent, current_price)
+    confirmation = _three_minute_confirmation(today)
+    multi_state = str(multi_timeframe.get("多周期结论", "周期分歧"))
+    trend_state = str(intraday_trend.get("trend_state", "数据不足"))
+    vdi = safe_float(volume_indicators.get("vdi", 0))
+
+    if multi_state == "多周期偏强" and trend_state not in {"下行", "低位修复"}:
+        path = "先买后卖"
+    elif multi_state == "多周期偏弱" or trend_state == "下行":
+        path = "先卖后买"
+    else:
+        path = "先卖后买" if current_price >= rolling_vwap or vdi < 0 else "先买后卖"
+
+    high_col = "high" if "high" in recent.columns else "close"
+    low_col = "low" if "low" in recent.columns else "close"
+    recent_high = safe_float(recent[high_col].tail(10).max())
+    recent_low = safe_float(recent[low_col].tail(10).min())
+    band = max(0.01, current_price * max(0.0008, min(0.004, sigma_pct / 100 * 1.25)))
+    buy_center = 0.40 * profile["val"] + 0.35 * (rolling_vwap - band) + 0.25 * recent_low
+    sell_center = 0.40 * profile["vah"] + 0.35 * (rolling_vwap + band) + 0.25 * recent_high
+
+    cost_pct = max(0.0, safe_float(trade_summary.get("median_cost_pct", 0.21), 0.21))
+    minimum_gross_pct = cost_pct + 0.25
+    historical_moves: list[float] = []
+    cycle_horizon = int(session["cycle_minutes"])
+    for _, group in work.groupby(work["datetime"].dt.date):
+        group = group.sort_values("datetime").reset_index(drop=True)
+        if len(group) < 5:
+            continue
+        for start in range(0, max(0, len(group) - cycle_horizon), max(1, cycle_horizon // 3)):
+            window = group.iloc[start:start + cycle_horizon + 1]
+            base = safe_float(window.iloc[0].get("close", 0))
+            if base > 0:
+                high = safe_float(window.get("high", window["close"]).max())
+                low = safe_float(window.get("low", window["close"]).min())
+                historical_moves.append(max(0.0, (high - low) / base * 100))
+    reachable_pct = _quantile(historical_moves, 0.35, default=max(minimum_gross_pct, sigma_pct * 3.0))
+    raw_spread_pct = max(0.0, (sell_center - buy_center) / current_price * 100)
+    target_spread_pct = max(minimum_gross_pct, min(raw_spread_pct, reachable_pct))
+
+    short_move_pct = max(0.08, sigma_pct * max(session["windows"][0], 3) ** 0.5)
+    if path == "先卖后买":
+        sell_center = max(current_price, min(sell_center, current_price * (1 + short_move_pct / 100)))
+        buy_center = sell_center / (1 + target_spread_pct / 100)
+    else:
+        buy_center = min(current_price, max(buy_center, current_price * (1 - short_move_pct / 100)))
+        sell_center = buy_center * (1 + target_spread_pct / 100)
+
+    probability, sample_count = _historical_cycle_probability(
+        work, target_date, latest, path, target_spread_pct, cycle_horizon,
+    )
+    if sample_count < 3:
+        ratio = reachable_pct / target_spread_pct if target_spread_pct > 0 else 0
+        probability = min(0.80, max(0.20, 0.50 + (ratio - 1) * 0.25))
+    if safe_float(volume_indicators.get("rvol", 0)) < 0.7:
+        probability -= 0.08
+    if path == "先买后卖" and vdi < -0.25:
+        probability -= 0.10
+    if path == "先卖后买" and vdi > 0.35:
+        probability -= 0.10
+    probability = min(0.95, max(0.05, probability))
+
+    tick = 0.01
+    total_width = max(tick, min(current_price * 0.0008, max(tick, current_price * sigma_pct / 100 * 0.15)))
+    buy_low = round(buy_center - total_width / 2, 2)
+    buy_high = round(buy_center + total_width / 2, 2)
+    sell_low = round(sell_center - total_width / 2, 2)
+    sell_high = round(sell_center + total_width / 2, 2)
+    if buy_high >= sell_low:
+        sell_low = round(buy_high * (1 + minimum_gross_pct / 100), 2)
+        sell_high = round(sell_low + tick, 2)
+
+    net_space_pct = max(0.0, (sell_low / max(buy_high, tick) - 1) * 100 - cost_pct)
+    enough_space = reachable_pct >= minimum_gross_pct and net_space_pct >= 0.20
+    confirmed = bool(confirmation["sell"] if path == "先卖后买" else confirmation["buy"])
+    required_confirmation = (
+        "滞涨确认" if path == "先卖后买" and confirmed
+        else "等待滞涨确认" if path == "先卖后买"
+        else "止跌确认" if confirmed
+        else "等待止跌确认"
+    )
+    if not enough_space:
+        execution = "不做T：可达空间不足以覆盖成本和目标收益"
+    elif probability < 0.55:
+        execution = "不做T：正确顺序闭环概率不足55%"
+    elif not confirmed:
+        execution = required_confirmation
+    else:
+        execution = f"可执行：{path}"
+
+    adjusted = dict(levels)
+    adjusted.update({
+        "support": round(min(safe_float(levels.get("support", buy_low)), buy_low), 2),
+        "pressure": round(max(safe_float(levels.get("pressure", sell_high)), sell_high), 2),
+        "buy_low": min(buy_low, buy_high),
+        "buy_high": max(buy_low, buy_high),
+        "sell_low": min(sell_low, sell_high),
+        "sell_high": max(sell_low, sell_high),
+    })
+    meta = {
+        "日内路径建议": path,
+        "执行状态": execution,
+        "闭环概率": round(probability * 100, 1),
+        "预计净空间": round(net_space_pct, 2),
+        "最低毛价差": round(minimum_gross_pct, 2),
+        "有效至": (latest + timedelta(minutes=2)).strftime("%H:%M"),
+        "有效分钟": 2,
+        "盘中阶段": session["name"],
+        "3分钟确认": required_confirmation,
+        "成交密集价": profile["poc"],
+        "成交密集下沿": profile["val"],
+        "成交密集上沿": profile["vah"],
+        "动态VWAP": round(rolling_vwap, 2),
+        "闭环样本数": sample_count,
+    }
+    return adjusted, meta
+
+
 def historical_trade_summary(code: str, name: str) -> dict[str, Any]:
     df = read_csv(Path("output/trade_records.csv"))
     if df.empty:
-        return {"trade_count": 0, "win_rate": 0.0, "avg_return_pct": 0.0, "avg_profit": 0.0}
+        return {"trade_count": 0, "win_rate": 0.0, "avg_return_pct": 0.0, "avg_profit": 0.0, "median_cost_pct": 0.21}
+
+    if "交易类型" in df.columns:
+        df = df[df["交易类型"].astype(str).eq("日内T")].copy()
 
     if "股票代码" in df.columns:
         df["股票代码"] = df["股票代码"].apply(normalize_code)
@@ -411,15 +877,22 @@ def historical_trade_summary(code: str, name: str) -> dict[str, Any]:
     code_mask = df.get("股票代码", pd.Series([""] * len(df))).astype(str).eq(normalize_code(code))
     matched = df[name_mask | code_mask].copy()
     if matched.empty:
-        return {"trade_count": 0, "win_rate": 0.0, "avg_return_pct": 0.0, "avg_profit": 0.0}
+        return {"trade_count": 0, "win_rate": 0.0, "avg_return_pct": 0.0, "avg_profit": 0.0, "median_cost_pct": 0.21}
 
     profit = pd.to_numeric(matched.get("到手利润", 0), errors="coerce").fillna(0)
     ret = pd.to_numeric(matched.get("收益率", 0), errors="coerce").fillna(0)
+    buy = pd.to_numeric(matched.get("买入价格", 0), errors="coerce").fillna(0)
+    quantity = pd.to_numeric(matched.get("数量", 0), errors="coerce").fillna(0)
+    fees = pd.to_numeric(matched.get("手续费合计", 0), errors="coerce").fillna(0)
+    principal = buy * quantity
+    cost_pct = (fees / principal.where(principal.gt(0))) * 100
+    median_cost_pct = safe_float(cost_pct.dropna().median(), 0.21)
     return {
         "trade_count": len(matched),
         "win_rate": round(float((profit > 0).mean()), 4),
         "avg_return_pct": round(float(ret.mean()), 4),
         "avg_profit": round(float(profit.mean()), 2),
+        "median_cost_pct": round(median_cost_pct, 3),
     }
 
 
@@ -497,9 +970,13 @@ def action_text(current_price: float, levels: dict[str, float]) -> str:
 
 
 def reason_text(row: dict[str, Any]) -> str:
+    commodity = ""
+    if str(row.get("关联品种", "")) not in {"", "无"}:
+        commodity = f" 外部参考：{row.get('外部价格区间', '')}；{row.get('外部指导', '')}。"
     return (
         f"昨收{row['昨收']}，竞价/开盘{row['集合竞价价']}，当前{row['当前价']}；"
         f"买区{row['买进区间']}，卖区{row['卖出区间']}。"
+        f"{commodity}"
     )
 
 
@@ -530,7 +1007,9 @@ def call_ai(config: dict, rows: list[dict[str, Any]]) -> tuple[dict[str, str], l
             "role": "system",
             "content": (
                 "你是A股日内T辅助风控助手。必须交叉核对当前价所处买卖区间、同时段量比RVOL、"
-                "量价方向VDI、分时趋势门槛和支撑压力，只基于给定JSON输出JSON对象。key为股票代码，value为"
+                "量价方向VDI、1/5/15/30分钟多周期结论、分时趋势门槛和支撑压力，只基于给定JSON输出JSON对象。"
+                "若有关联品种，还必须核对伦敦金或碳酸锂期货的趋势、支撑压力区间和外部指导；"
+                "1分钟急跌或多周期偏弱时不得建议低吸；周期分歧时必须提示等待。key为股票代码，value为"
                 "不超过36个汉字的具体动作与否决条件；量价冲突时优先提示等待，不要编造行情。"
             ),
         },
@@ -640,6 +1119,9 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
         targets = FIXED_HOLDINGS
 
     rows = []
+    commodity_guidance = load_commodity_guidance()
+    sector_map = load_sector_map()
+    personal_profile = load_personal_profile()
     for item in targets:
         code = normalize_code(item.get("股票代码", ""))
         name = str(item.get("股票名称", ""))
@@ -681,7 +1163,7 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             recent_high = minute_stats["recent_high"] or day_high
             recent_low = minute_stats["recent_low"] or day_low
             minute_vwap = minute_stats["minute_vwap"] or safe_float(quote.get("今开", 0)) or current_price
-            levels = build_intraday_levels(
+            day_levels = build_intraday_levels(
                 current_price=current_price,
                 day_high=day_high,
                 day_low=day_low,
@@ -690,21 +1172,55 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
                 minute_vwap=minute_vwap,
                 atr=atr,
             )
+            multi_timeframe = calculate_multi_timeframe_levels(
+                minute_df,
+                quote_date,
+                current_price,
+                atr,
+                day_levels,
+            )
+            levels = multi_timeframe["levels"]
             if minute_stats["minute_rows"] >= 3:
-                level_basis = "当日分钟线动态"
+                level_basis = "1/5/15/30分钟多周期综合"
             elif quote_high > 0 or quote_low > 0:
                 level_basis = "当日实时行情动态"
             else:
                 level_basis = "当日集合竞价动态"
         else:
             levels = {key: 0.0 for key in ["support", "pressure", "buy_low", "buy_high", "sell_low", "sell_high"]}
+            day_levels = levels.copy()
+            multi_timeframe = calculate_multi_timeframe_levels(
+                minute_df,
+                quote_date,
+                current_price,
+                atr,
+                day_levels,
+            )
             level_basis = "等待当日行情"
+        sector_name = sector_map.get(code, "")
+        commodity_symbols = linked_symbols(code, name, sector_name)
+        levels, commodity_meta = apply_commodity_guidance(levels, commodity_guidance, commodity_symbols)
+        levels, personal_meta = apply_personal_calibration(levels, personal_profile)
+        levels, precise_meta = calculate_precise_intraday_plan(
+            minute_df,
+            quote_date,
+            current_price,
+            levels,
+            volume_indicators,
+            intraday_trend,
+            multi_timeframe,
+            trade,
+        )
+        multi_timeframe["levels"] = levels
+        if commodity_symbols:
+            level_basis = f"{level_basis} + 外部商品小幅校正"
+        level_basis = f"{level_basis} + 成交密集区/VWAP/闭环可达率"
         row = {
             "刷新时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "股票代码": code,
             "股票名称": name,
             "状态": "成功" if current_price > 0 else "当日行情不足",
-            "操作": action_text(current_price, levels),
+            "操作": precise_meta.get("执行状态", action_text(current_price, levels)),
             "支撑位": levels["support"],
             "压力位": levels["pressure"],
             "买进区间": f"{levels['buy_low']}-{levels['buy_high']}",
@@ -716,6 +1232,27 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             "当前价": round(current_price, 2) if current_price else "",
             "实时行情时间": " ".join(part for part in [quote_date, str(quote.get("行情时间", "")).strip()] if part),
             "区间口径": level_basis,
+            "所属板块": sector_name,
+            **commodity_meta,
+            **personal_meta,
+            **precise_meta,
+            "全天锚定支撑": day_levels["support"],
+            "全天锚定压力": day_levels["pressure"],
+            "1分钟涨跌": multi_timeframe["1分钟涨跌"],
+            "1分钟状态": multi_timeframe["1分钟状态"],
+            "5分钟趋势": multi_timeframe["5分钟趋势"],
+            "5分钟买进区间": multi_timeframe["5分钟买进区间"],
+            "5分钟卖出区间": multi_timeframe["5分钟卖出区间"],
+            "15分钟趋势": multi_timeframe["15分钟趋势"],
+            "15分钟买进区间": multi_timeframe["15分钟买进区间"],
+            "15分钟卖出区间": multi_timeframe["15分钟卖出区间"],
+            "30分钟趋势": multi_timeframe["30分钟趋势"],
+            "30分钟买进区间": multi_timeframe["30分钟买进区间"],
+            "30分钟卖出区间": multi_timeframe["30分钟卖出区间"],
+            "周期一致性": multi_timeframe["周期一致性"],
+            "多周期结论": multi_timeframe["多周期结论"],
+            "综合执行提示": multi_timeframe["综合执行提示"],
+            "分钟最新时间": multi_timeframe["分钟最新时间"],
             "同时段量比": volume_indicators["rvol"],
             "量价方向": volume_indicators["vdi"],
             "量能权重": round(volume_indicators["volume_weight"] * 100, 1),
@@ -763,7 +1300,12 @@ def write_report(df: pd.DataFrame, api_usage: list[dict[str, Any]]) -> None:
     OUTPUT_MD.write_text("\n".join(lines), encoding="utf-8")
 
 
-def run_opening_levels(stock_code: str | None = None, stock_name: str | None = None, use_ai: bool = True) -> pd.DataFrame:
+def run_opening_levels(
+    stock_code: str | None = None,
+    stock_name: str | None = None,
+    use_ai: bool = True,
+    send_push: bool = True,
+) -> pd.DataFrame:
     config = load_yaml_config("config.yaml", DEFAULT_CONFIG)
     rows = build_stock_rows(stock_code or "", stock_name or "")
     ok_rows = [row for row in rows if row.get("状态") == "成功"]
@@ -786,8 +1328,14 @@ def run_opening_levels(stock_code: str | None = None, stock_name: str | None = N
     write_report(df, api_usage)
     print(f"开盘支撑压力已生成：{OUTPUT_CSV}")
     print(df.to_string(index=False))
-    send_pushplus_message("A股隔日T开盘区间", build_mobile_opening_levels_html(df))
+    if send_push:
+        send_pushplus_message("A股隔日T开盘区间", build_mobile_opening_levels_html(df))
     return df
+
+
+def run_opening_levels_live(stock_code: str | None = None) -> pd.DataFrame:
+    """Refresh minute-level zones without DS calls or mobile push."""
+    return run_opening_levels(stock_code=stock_code, use_ai=False, send_push=False)
 
 
 if __name__ == "__main__":
