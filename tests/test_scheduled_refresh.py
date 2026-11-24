@@ -7,7 +7,14 @@ from datetime import datetime
 from unittest.mock import patch
 
 from intraday_ds_advisor import key_window_trigger
-from scheduled_refresh import SCHEDULED_JOBS, default_state, due_jobs, job_key, recover_interrupted_state
+from scheduled_refresh import (
+    FAST_COMMAND_TIMEOUTS,
+    SCHEDULED_JOBS,
+    default_state,
+    due_jobs,
+    job_key,
+    recover_interrupted_state,
+)
 
 
 class ScheduledRefreshTest(unittest.TestCase):
@@ -31,6 +38,13 @@ class ScheduledRefreshTest(unittest.TestCase):
         self.assertIn("holding-period-advice", jobs["14:50"])
         self.assertNotIn("holding-period-advice", jobs["15:15"])
         self.assertEqual(jobs["15:20"], ["prediction-review", "daily-report", "performance-report"])
+
+    def test_close_advice_runs_before_network_heavy_tail_tasks(self):
+        jobs = {job["time"]: job["commands"] for job in SCHEDULED_JOBS}
+
+        self.assertLess(jobs["14:30"].index("holding-period-advice"), jobs["14:30"].index("intraday-ds-force"))
+        self.assertLess(jobs["14:30"].index("holding-period-advice"), jobs["14:30"].index("model-predict"))
+        self.assertEqual(FAST_COMMAND_TIMEOUTS["intraday-ds-force"], 35)
 
     def test_due_jobs_runs_missed_jobs_once_per_day(self):
         state = default_state()

@@ -20,6 +20,11 @@ LOG_DIR = Path("logs")
 LOCK_FILE = LOG_DIR / "scheduled_refresh.lock"
 CHECK_INTERVAL_SECONDS = 60
 COMMAND_TIMEOUT_SECONDS = 60 * 45
+FAST_COMMAND_TIMEOUTS = {
+    "intraday-ds-advice": 35,
+    "intraday-ds-force": 35,
+    "holding-period-advice": 45,
+}
 
 SCHEDULED_JOBS = [
     {
@@ -160,14 +165,14 @@ SCHEDULED_JOBS = [
             "opening-levels-live",
             "holdings-signals",
             "sell",
+            "t-mode",
+            "holding-period-advice",
+            "intraday-ds-force",
             "lunch",
             "sector-rotation",
             "model-predict",
             "probability-predict",
             "decision-fusion",
-            "t-mode",
-            "intraday-ds-force",
-            "holding-period-advice",
         ],
     },
     {
@@ -179,8 +184,8 @@ SCHEDULED_JOBS = [
             "holdings-signals",
             "sell",
             "t-mode",
-            "intraday-ds-force",
             "holding-period-advice",
+            "intraday-ds-force",
         ],
     },
     {
@@ -343,7 +348,7 @@ def run_main_command(command: str, *, migrate: bool = True) -> dict[str, Any]:
             text=True,
             encoding="utf-8",
             errors="ignore",
-            timeout=COMMAND_TIMEOUT_SECONDS,
+            timeout=FAST_COMMAND_TIMEOUTS.get(command, COMMAND_TIMEOUT_SECONDS),
         )
         finished = now_text()
         success = result.returncode == 0

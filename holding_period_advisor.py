@@ -190,9 +190,11 @@ def call_deepseek(rows: list[dict[str, Any]]) -> tuple[dict[str, dict[str, str]]
         return {}, f"failed:{type(exc).__name__}"
 
 
-def run_holding_period_advice() -> pd.DataFrame:
-    rows = build_rule_rows()
-    ds_rows, ds_status = call_deepseek(rows)
+def build_advice_frame(
+    rows: list[dict[str, Any]],
+    ds_rows: dict[str, dict[str, str]],
+    ds_status: str,
+) -> pd.DataFrame:
     result = []
     for row in rows:
         ds = ds_rows.get(row["股票代码"], {})
@@ -204,16 +206,36 @@ def run_holding_period_advice() -> pd.DataFrame:
         result.append({
             **row,
             "收盘去留意见": opinion,
-            "DS置信度": ds.get("置信度", "低"),
+            "DS置信度": ds.get("置信度", "规则" if ds_status == "规则先行" else "低"),
             "DS理由": ds.get("理由", row["规则否决条件"]),
             "最晚退出": ds.get("最晚退出", "当日" if opinion == "日内闭环" else "下一交易日14:00"),
             "DS状态": ds_status,
         })
-    df = pd.DataFrame(result)
+    return pd.DataFrame(result)
+
+
+def write_advice_report(df: pd.DataFrame) -> None:
     OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
-    lines = ["# 固定持仓收盘去留意见", "", f"- 生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", "- 默认：新增T仓日内闭环；隔日和长周期仅针对底仓提供观察意见。", "", df.to_markdown(index=False) if not df.empty else "暂无数据。"]
+    lines = [
+        "# 固定持仓收盘去留意见",
+        "",
+        f"- 生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        "- 默认：新增T仓日内闭环；隔日和长周期仅针对底仓提供观察意见。",
+        "",
+        df.to_markdown(index=False) if not df.empty else "暂无数据。",
+    ]
     OUTPUT_MD.write_text("\n".join(lines), encoding="utf-8")
+
+
+def run_holding_period_advice() -> pd.DataFrame:
+    rows = build_rule_rows()
+    # First persist the deterministic close decision. If the DS request stalls,
+    # the page still has a timely 14:30 answer instead of showing "waiting".
+    write_advice_report(build_advice_frame(rows, {}, "规则先行"))
+    ds_rows, ds_status = call_deepseek(rows)
+    df = build_advice_frame(rows, ds_rows, ds_status)
+    write_advice_report(df)
     print(f"收盘去留意见已生成：{OUTPUT_CSV}")
     return df
 

@@ -2566,7 +2566,10 @@ def render_t_holding_cards(
         close_time = pd.to_datetime(value(holding_period, "生成时间", default=""), errors="coerce")
         close_is_today = pd.notna(close_time) and close_time.date() == datetime.now().date()
         if not close_is_today:
-            overnight_action = "等待14:30判断"
+            if datetime.now().hour * 60 + datetime.now().minute >= 14 * 60 + 30:
+                overnight_action = "判断延迟，先按日内闭环处理"
+            else:
+                overnight_action = "等待14:30判断"
         elif close_opinion == "允许隔日观察":
             overnight_action = "可以隔夜，明日14:00前再判断"
         elif close_opinion == "长周期观察":
