@@ -94,6 +94,34 @@ def simple_action(row: dict[str, Any]) -> str:
     return "现在不操作"
 
 
+def two_sided_actions(row: dict[str, Any]) -> tuple[str, str]:
+    buy_zone = str(row.get("买入区间", "")).strip() or "等待刷新"
+    sell_zone = str(row.get("卖出区间", "")).strip() or "等待刷新"
+    buy = f"最好在{buy_zone}止跌后买"
+    sell = f"到{sell_zone}滞涨后卖"
+    if str(row.get("全天位置", "")) == "高位":
+        buy = f"不追高，等{buy_zone}再买"
+    if str(row.get("全天位置", "")) == "低位":
+        sell = f"不杀跌，反弹到{sell_zone}再卖"
+    return buy, sell
+
+
+def ensure_two_sided_price_advice(
+    row: dict[str, Any],
+    buy_advice: str,
+    sell_advice: str,
+) -> tuple[str, str]:
+    """Keep both actionable zones visible even when DS recommends no trade now."""
+    fallback_buy, fallback_sell = two_sided_actions(row)
+    buy_zone = str(row.get("买入区间", "")).strip()
+    sell_zone = str(row.get("卖出区间", "")).strip()
+    if not buy_advice or (buy_zone and buy_zone not in buy_advice):
+        buy_advice = fallback_buy
+    if not sell_advice or (sell_zone and sell_zone not in sell_advice):
+        sell_advice = fallback_sell
+    return buy_advice, sell_advice
+
+
 def build_payload_rows() -> list[dict[str, Any]]:
     decisions = latest_by_code(read_csv(T_MODE_FILE))
     levels = latest_by_code(read_csv(LEVELS_FILE))
@@ -127,6 +155,14 @@ def build_payload_rows() -> list[dict[str, Any]]:
             "风险等级": decision.get("风险等级", ""),
             "外部趋势": level.get("外部趋势", "不适用"),
             "外部指导": level.get("外部指导", ""),
+            "全天定性": level.get("全天定性", "数据不足"),
+            "全天位置": level.get("全天位置", "未知"),
+            "全天位置分": level.get("全天位置分", 50),
+            "全天中枢": level.get("全天中枢", ""),
+            "全天合理买区": level.get("全天合理买区", ""),
+            "全天合理卖区": level.get("全天合理卖区", ""),
+            "全天追高线": level.get("全天追高线", ""),
+            "结构状态": level.get("结构状态", ""),
         })
     return rows
 
@@ -174,10 +210,13 @@ def call_deepseek(rows: list[dict[str, Any]], trigger: str) -> tuple[dict[str, d
         return {}, "disabled"
     system_prompt = (
         "你是A股日内T关键时点复核助手。算法每分钟计算价格，你只复核动作，不得修改买卖区间。"
+        "用户当前可能尚未操作、已经买入或已经卖出，因此每只股票必须同时给出买入和卖出两方面建议，禁止只给单边动作。"
+        "全天价格地图决定贵贱和买卖角色，分钟数据只决定是否立即执行；结构未破时不得把原买点改称卖点。"
         "必须服从算法硬约束：算法为不做T时不得改成交易；区间已过有效期时只能建议等待刷新；"
         "急跌、多周期偏弱或放量抛压时不得建议低吸；急拉且放量承接时不得机械卖飞。"
-        "只输出严格JSON：{\"建议\":[{\"股票代码\":\"六位代码\",\"当下建议\":\"不超过22字的口语动作\","
-        "\"关键原因\":\"不超过28字\",\"置信度\":\"高|中|低\"}]}。表达必须简单，例如：现在不操作；到XX卖，回落XX买回；先等止跌。"
+        "只输出严格JSON：{\"建议\":[{\"股票代码\":\"六位代码\",\"当前建议\":\"不超过16字\","
+        "\"买入建议\":\"必须含买区和确认条件，不超过28字\",\"卖出建议\":\"必须含卖区和确认条件，不超过28字\","
+        "\"关键原因\":\"不超过28字\",\"置信度\":\"高|中|低\"}]}。例如：当前先等确认；买入建议=最好在24.72-24.76止跌后买；卖出建议=到24.94-24.95滞涨后卖。"
     )
     load_local_env()
     try:
@@ -234,7 +273,11 @@ def run_intraday_ds_advice(
         code = normalize_code(row.get("股票代码", ""))
         old = old_rows.get(code, {})
         ds = ds_rows.get(code, {})
-        advice = ds.get("当下建议") or (old.get("当下建议") if code not in due_codes else "") or row["算法当下建议"]
+        fallback_buy, fallback_sell = two_sided_actions(row)
+        advice = ds.get("当前建议") or ds.get("当下建议") or (old.get("当下建议") if code not in due_codes else "") or row["算法当下建议"]
+        buy_advice = ds.get("买入建议") or (old.get("买入建议") if code not in due_codes else "") or fallback_buy
+        sell_advice = ds.get("卖出建议") or (old.get("卖出建议") if code not in due_codes else "") or fallback_sell
+        buy_advice, sell_advice = ensure_two_sided_price_advice(row, buy_advice, sell_advice)
         reason = ds.get("关键原因") or (old.get("关键原因") if code not in due_codes else "") or str(row.get("算法执行状态", ""))
         confidence = ds.get("置信度") or (old.get("DS置信度") if code not in due_codes else "") or "低"
         result.append({
@@ -242,6 +285,8 @@ def run_intraday_ds_advice(
             "股票代码": code,
             "股票名称": row.get("股票名称", code),
             "当下建议": advice,
+            "买入建议": buy_advice,
+            "卖出建议": sell_advice,
             "关键原因": reason,
             "DS置信度": confidence,
             "触发点": trigger if code in due_codes else old.get("触发点", ""),

@@ -96,6 +96,7 @@ SECTOR_ROTATION_FILE = Path("output/sector_rotation.csv")
 SECTOR_ROTATION_MD_FILE = Path("output/sector_rotation_report.md")
 PERFORMANCE_REPORT_FILE = Path("output/performance_report.csv")
 PERFORMANCE_REPORT_MD_FILE = Path("output/performance_report.md")
+MORNING_MAP_BACKTEST_FILE = Path("output/backtests/morning_daily_map_backtest.csv")
 
 
 st.set_page_config(
@@ -2530,9 +2531,16 @@ def render_t_holding_cards(
         close_reason = value(holding_period, "DS理由", "规则否决条件", default="新增T仓默认日内闭环")
         close_deadline = value(holding_period, "最晚退出", default="当日")
         ds_now_action = value(intraday_ds, "当下建议", default="")
+        ds_buy_action = value(intraday_ds, "买入建议", default="")
+        ds_sell_action = value(intraday_ds, "卖出建议", default="")
         ds_now_reason = value(intraday_ds, "关键原因", default="")
         ds_now_confidence = value(intraday_ds, "DS置信度", default="-")
         ds_now_time = value(intraday_ds, "生成时间", default="")
+        daily_bias = value(levels, "全天定性", default="数据不足")
+        daily_location = value(levels, "全天位置", default="未知")
+        daily_location_score = value(levels, "全天位置分", default="-")
+        daily_fair = value(levels, "全天中枢", default="-")
+        daily_structure = value(levels, "结构状态", default="等待生成")
         rvol_text = f"{rvol}x" if rvol != "-" else "-"
         weight_text = f"{volume_weight}%" if volume_weight != "-" else "-"
         vwap_text = f"{vwap_deviation}%" if vwap_deviation != "-" else "-"
@@ -2550,6 +2558,10 @@ def render_t_holding_cards(
         ds_time = pd.to_datetime(ds_now_time, errors="coerce")
         ds_is_today = pd.notna(ds_time) and ds_time.date() == datetime.now().date()
         now_action = ds_now_action if ds_is_today and ds_now_action not in {"", "-"} else fallback_now
+        fallback_buy = f"最好在 {buy_range} 止跌后买"
+        fallback_sell = f"到 {sell_range} 滞涨后卖"
+        buy_action = ds_buy_action if ds_is_today and ds_buy_action not in {"", "-"} else fallback_buy
+        sell_action = ds_sell_action if ds_is_today and ds_sell_action not in {"", "-"} else fallback_sell
 
         close_time = pd.to_datetime(value(holding_period, "生成时间", default=""), errors="coerce")
         close_is_today = pd.notna(close_time) and close_time.date() == datetime.now().date()
@@ -2596,7 +2608,8 @@ def render_t_holding_cards(
         cards.append(
             '<article class="holding-card">'
             f'<h4>{safe_text(name)} <small>{safe_text(code)} · 当前 {safe_text(current_price)}</small></h4>'
-            f'<div class="holding-now"><b>现在</b><strong>{safe_text(now_action)}</strong></div>'
+            f'<div class="holding-day-map"><b>全天</b><strong>{safe_text(daily_bias)} · {safe_text(daily_location)}（{safe_text(daily_location_score)}）</strong><span>中枢 {safe_text(daily_fair)} · {safe_text(daily_structure)}</span></div>'
+            f'<div class="holding-now"><b>现在</b><strong>{safe_text(now_action)}</strong><p><em>买</em>{safe_text(buy_action)}</p><p><em>卖</em>{safe_text(sell_action)}</p></div>'
             '<div class="holding-keydata">'
             f'<span><b>买点</b><strong>{safe_text(buy_range)}</strong></span>'
             f'<span><b>卖点</b><strong>{safe_text(sell_range)}</strong></span>'
@@ -2634,10 +2647,16 @@ def render_t_holding_cards(
         .holding-card h4 { font-size:25px; line-height:1.2; margin:0 0 14px; letter-spacing:0; }
         .holding-card h4 small { color:#9ca3af; font-size:16px; font-weight:500; }
         .holding-now,.holding-overnight { border-radius:6px; padding:14px 16px; margin:10px 0; }
+        .holding-day-map { padding:10px 0 12px; border-bottom:1px solid rgba(148,163,184,.22); }
+        .holding-day-map b { color:#9ca3af; font-size:14px; margin-right:10px; }
+        .holding-day-map strong { color:#f3f4f6; font-size:18px; }
+        .holding-day-map span { color:#9ca3af; display:block; font-size:13px; margin-top:4px; }
         .holding-now { background:rgba(43,105,163,.24); border-left:4px solid #3b82f6; }
         .holding-overnight { background:rgba(30,64,175,.10); border:1px solid rgba(96,165,250,.28); }
         .holding-now b,.holding-overnight b { color:#9ca3af; display:block; font-size:14px; margin-bottom:4px; }
         .holding-now strong,.holding-overnight strong { color:#f3f4f6; display:block; font-size:21px; line-height:1.4; }
+        .holding-now p { color:#d1d5db; font-size:15px; line-height:1.45; margin:7px 0 0; }
+        .holding-now em { color:#93c5fd; font-style:normal; font-weight:700; margin-right:8px; }
         .holding-keydata { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; padding:13px 0; border-top:1px solid rgba(148,163,184,.2); border-bottom:1px solid rgba(148,163,184,.2); }
         .holding-keydata span { min-width:0; }
         .holding-keydata b { color:#9ca3af; display:block; font-size:14px; margin-bottom:4px; }
@@ -2735,6 +2754,46 @@ def render_t_mode_live_refresh() -> None:
     )
 
 
+def render_morning_map_backtest() -> None:
+    if not MORNING_MAP_BACKTEST_FILE.exists():
+        return
+    try:
+        frame = pd.read_csv(MORNING_MAP_BACKTEST_FILE, dtype={"股票代码": str})
+    except Exception:
+        return
+    if frame.empty or "版本" not in frame.columns:
+        return
+    latest_date = str(frame["回测日期"].dropna().max()) if "回测日期" in frame.columns else ""
+    latest = frame[frame["回测日期"].astype(str).eq(latest_date)] if latest_date else frame
+    v2 = latest[latest["版本"].eq("v2_全天约束+分时确认")].copy()
+    if v2.empty:
+        return
+
+    triggered = v2[v2["状态"].isin(["完成闭环", "只成交第一腿"])]
+    completed = v2[v2["状态"].eq("完成闭环")]
+    completion_rate = len(completed) / len(triggered) * 100 if len(triggered) else 0.0
+    average_return = safe_float(completed["净收益率"].mean()) if not completed.empty else 0.0
+    sample_return = safe_float(v2["净收益率"].sum()) / len(v2) if len(v2) else 0.0
+
+    st.subheader("今日上午指标回测")
+    st.caption(f"{latest_date} 10:00前生成全天地图，使用10:01-11:30分钟线验证；收益已扣除个股历史中位交易成本。")
+    columns = st.columns(5)
+    columns[0].metric("固定持仓", len(v2))
+    columns[1].metric("触发交易", len(triggered))
+    columns[2].metric("完成闭环", len(completed))
+    columns[3].metric("触发后完成率", f"{completion_rate:.1f}%")
+    columns[4].metric("平均净收益", f"{average_return:.3f}%")
+    status = "达到试用门槛" if completion_rate >= 55 and average_return >= 0.20 else "未达到试用门槛"
+    st.info(f"回测结论：{status}；9只固定持仓平均贡献 {sample_return:.3f}%，未确认的机会不计收益。")
+
+    detail_columns = [
+        "股票名称", "全天定性", "10点位置", "日内路径", "买入区间", "卖出区间",
+        "确认时间", "状态", "第一腿时间", "闭环时间", "净收益率",
+    ]
+    with st.expander("查看上午回测明细", expanded=False):
+        st.dataframe(v2[[column for column in detail_columns if column in v2.columns]], hide_index=True, width="stretch")
+
+
 def render_t_mode_panel() -> None:
     st.title("日内交易 > 做T判断与支撑压力")
     st.caption("交易时段每60秒自动刷新并重新计算；1/5/15/30分钟只用于确认方向，页面最终只给一组可信买卖区间。")
@@ -2772,6 +2831,7 @@ def render_t_mode_panel() -> None:
             st.warning(f"手动刷新失败：{error[-180:]}")
 
     render_t_mode_live_refresh()
+    render_morning_map_backtest()
 
     if t_mode_decision_df.empty and opening_levels_df.empty:
         st.info("暂无做T模式，请先刷新开盘T区间和持仓买卖点。")

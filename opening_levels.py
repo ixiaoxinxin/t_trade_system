@@ -16,6 +16,7 @@ import pandas as pd
 
 from common import load_yaml_config, normalize_code, safe_float
 from commodity_guidance import apply_commodity_guidance, linked_symbols, load_commodity_guidance, load_sector_map
+from daily_price_map import blend_execution_with_daily_map, build_daily_price_map
 from data_provider import get_all_stocks, get_stock_daily, get_stock_minute, get_stock_realtime_quote
 from fixed_holdings import FIXED_HOLDINGS
 from llm_labeler import load_local_env
@@ -706,6 +707,7 @@ def calculate_precise_intraday_plan(
     intraday_trend: dict[str, Any],
     multi_timeframe: dict[str, Any],
     trade_summary: dict[str, Any],
+    daily_map: dict[str, Any] | None = None,
 ) -> tuple[dict[str, float], dict[str, Any]]:
     """Convert broad technical levels into a short-lived, cost-aware intraday T plan."""
     fallback = {
@@ -751,7 +753,14 @@ def calculate_precise_intraday_plan(
     trend_state = str(intraday_trend.get("trend_state", "数据不足"))
     vdi = safe_float(volume_indicators.get("vdi", 0))
 
-    if multi_state == "多周期偏强" and trend_state not in {"下行", "低位修复"}:
+    daily_map = daily_map or {}
+    location_score = safe_float(daily_map.get("location_score", 50), 50)
+    daily_bias = str(daily_map.get("daily_bias", "数据不足"))
+    if location_score <= 35 and daily_bias not in {"偏弱", "高开回落"}:
+        path = "先买后卖"
+    elif location_score >= 65 or daily_bias in {"偏弱", "高开回落"}:
+        path = "先卖后买"
+    elif multi_state == "多周期偏强" and trend_state not in {"下行", "低位修复"}:
         path = "先买后卖"
     elif multi_state == "多周期偏弱" or trend_state == "下行":
         path = "先卖后买"
@@ -817,9 +826,36 @@ def calculate_precise_intraday_plan(
         sell_low = round(buy_high * (1 + minimum_gross_pct / 100), 2)
         sell_high = round(sell_low + tick, 2)
 
+    guarded, guard_meta = blend_execution_with_daily_map(
+        {
+            "support": safe_float(levels.get("support", buy_low)),
+            "pressure": safe_float(levels.get("pressure", sell_high)),
+            "buy_low": buy_low,
+            "buy_high": buy_high,
+            "sell_low": sell_low,
+            "sell_high": sell_high,
+        },
+        daily_map,
+        current_price,
+    )
+    buy_low = safe_float(guarded.get("buy_low", buy_low))
+    buy_high = safe_float(guarded.get("buy_high", buy_high))
+    sell_low = safe_float(guarded.get("sell_low", sell_low))
+    sell_high = safe_float(guarded.get("sell_high", sell_high))
+
     net_space_pct = max(0.0, (sell_low / max(buy_high, tick) - 1) * 100 - cost_pct)
     enough_space = reachable_pct >= minimum_gross_pct and net_space_pct >= 0.20
     confirmed = bool(confirmation["sell"] if path == "先卖后买" else confirmation["buy"])
+    strong_day_sell_block = (
+        path == "先卖后买"
+        and daily_bias == "偏强"
+        and str(daily_map.get("break_state", "")) != "向下破位已确认"
+    )
+    weak_day_buy_block = (
+        path == "先买后卖"
+        and daily_bias in {"偏弱", "高开回落"}
+        and str(daily_map.get("break_state", "")) != "向上突破已确认"
+    )
     required_confirmation = (
         "滞涨确认" if path == "先卖后买" and confirmed
         else "等待滞涨确认" if path == "先卖后买"
@@ -830,6 +866,10 @@ def calculate_precise_intraday_plan(
         execution = "不做T：可达空间不足以覆盖成本和目标收益"
     elif probability < 0.55:
         execution = "不做T：正确顺序闭环概率不足55%"
+    elif strong_day_sell_block:
+        execution = "不做T：强势日未确认转弱，避免卖飞"
+    elif weak_day_buy_block:
+        execution = "不做T：弱势日未确认转强，避免买贵"
     elif not confirmed:
         execution = required_confirmation
     else:
@@ -837,8 +877,8 @@ def calculate_precise_intraday_plan(
 
     adjusted = dict(levels)
     adjusted.update({
-        "support": round(min(safe_float(levels.get("support", buy_low)), buy_low), 2),
-        "pressure": round(max(safe_float(levels.get("pressure", sell_high)), sell_high), 2),
+        "support": round(safe_float(guarded.get("support", levels.get("support", buy_low))), 2),
+        "pressure": round(safe_float(guarded.get("pressure", levels.get("pressure", sell_high))), 2),
         "buy_low": min(buy_low, buy_high),
         "buy_high": max(buy_low, buy_high),
         "sell_low": min(sell_low, sell_high),
@@ -859,6 +899,8 @@ def calculate_precise_intraday_plan(
         "成交密集上沿": profile["vah"],
         "动态VWAP": round(rolling_vwap, 2),
         "闭环样本数": sample_count,
+        "全天约束": guard_meta.get("daily_guard", "全天地图不足"),
+        "买卖角色": guard_meta.get("daily_role", "未约束"),
     }
     return adjusted, meta
 
@@ -1149,6 +1191,7 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
         minute_stats = today_minute_stats(minute_df, quote_date)
         volume_indicators = calculate_volume_indicators(minute_df, daily_df, quote_date)
         intraday_trend = calculate_intraday_trend(minute_df, quote_date)
+        daily_map = build_daily_price_map(daily_df, minute_df, quote_date, current_price, atr)
         if current_price > 0:
             quote_high = safe_float(quote.get("最高", 0))
             quote_low = safe_float(quote.get("最低", 0))
@@ -1210,6 +1253,7 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             intraday_trend,
             multi_timeframe,
             trade,
+            daily_map,
         )
         multi_timeframe["levels"] = levels
         if commodity_symbols:
@@ -1236,8 +1280,17 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             **commodity_meta,
             **personal_meta,
             **precise_meta,
-            "全天锚定支撑": day_levels["support"],
-            "全天锚定压力": day_levels["pressure"],
+            "全天定性": daily_map["daily_bias"],
+            "全天位置": daily_map["daily_location"],
+            "全天位置分": daily_map["location_score"],
+            "全天中枢": daily_map["fair_value"],
+            "全天合理买区": daily_map["buy_zone"],
+            "全天合理卖区": daily_map["sell_zone"],
+            "全天追高线": daily_map["chase_line"],
+            "结构状态": daily_map["break_state"],
+            "全天地图时间": daily_map["map_time"],
+            "全天锚定支撑": daily_map["support"],
+            "全天锚定压力": daily_map["pressure"],
             "1分钟涨跌": multi_timeframe["1分钟涨跌"],
             "1分钟状态": multi_timeframe["1分钟状态"],
             "5分钟趋势": multi_timeframe["5分钟趋势"],

@@ -75,6 +75,11 @@ COMMANDS = {
         "runner": ("intraday_ds_advisor", "run_intraday_ds_manual"),
         "outputs": ["output/intraday_ds_advice.csv"],
     },
+    "morning-map-backtest": {
+        "description": "用固定持仓上午分钟线回测全天价格地图",
+        "runner": ("intraday_map_backtest", "run_morning_daily_map_backtest"),
+        "outputs": ["output/backtests/morning_daily_map_backtest.csv", "output/backtests/morning_daily_map_backtest.md"],
+    },
     "metal-macro": {
         "description": "生成金属与利率联动预测",
         "runner": ("metal_macro_engine", "run_metal_macro"),
