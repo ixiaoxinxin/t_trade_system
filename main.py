@@ -70,6 +70,11 @@ COMMANDS = {
         "runner": ("intraday_ds_advisor", "run_intraday_ds_forced"),
         "outputs": ["output/intraday_ds_advice.csv"],
     },
+    "intraday-ds-manual": {
+        "description": "手动刷新时强制调用DeepSeek复核全部持仓",
+        "runner": ("intraday_ds_advisor", "run_intraday_ds_manual"),
+        "outputs": ["output/intraday_ds_advice.csv"],
+    },
     "metal-macro": {
         "description": "生成金属与利率联动预测",
         "runner": ("metal_macro_engine", "run_metal_macro"),

@@ -213,11 +213,16 @@ def call_deepseek(rows: list[dict[str, Any]], trigger: str) -> tuple[dict[str, d
         return {}, f"failed:{type(exc).__name__}"
 
 
-def run_intraday_ds_advice(*, force: bool = False, trigger: str = "状态变化") -> pd.DataFrame:
+def run_intraday_ds_advice(
+    *,
+    force: bool = False,
+    trigger: str = "状态变化",
+    deduplicate_force: bool = True,
+) -> pd.DataFrame:
     rows = build_payload_rows()
     state = read_state()
     current_minute = datetime.now().strftime("%Y-%m-%d %H:%M")
-    if force and state.get("last_forced_minute") == current_minute:
+    if force and deduplicate_force and state.get("last_forced_minute") == current_minute:
         force = False
     due = select_due_rows(rows, state, force)
     ds_rows, ds_status = call_deepseek(due, trigger)
@@ -264,6 +269,14 @@ def run_intraday_ds_advice(*, force: bool = False, trigger: str = "状态变化"
 def run_intraday_ds_forced() -> pd.DataFrame:
     trigger = key_window_trigger() or "固定关键时点"
     return run_intraday_ds_advice(force=True, trigger=trigger)
+
+
+def run_intraday_ds_manual() -> pd.DataFrame:
+    return run_intraday_ds_advice(
+        force=True,
+        trigger="手动刷新",
+        deduplicate_force=False,
+    )
 
 
 if __name__ == "__main__":

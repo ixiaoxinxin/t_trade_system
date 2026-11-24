@@ -2762,12 +2762,13 @@ def render_t_mode_panel() -> None:
         with st.spinner("正在获取最新分时行情并重新计算..."):
             opening_ok, _, opening_error = run_command(["main.py", "opening-levels-live"])
             t_mode_ok, _, t_mode_error = run_command(["main.py", "t-mode"]) if opening_ok else (False, "", "")
+            ds_ok, ds_error = False, ""
             if opening_ok and t_mode_ok:
-                run_command(["main.py", "intraday-ds-advice"])
-        if opening_ok and t_mode_ok:
-            st.success("手动刷新完成，下面卡片已使用最新结果。")
+                ds_ok, _, ds_error = run_command(["main.py", "intraday-ds-manual"])
+        if opening_ok and t_mode_ok and ds_ok:
+            st.success("手动刷新完成，DS指导意见和卡片数据均已更新。")
         else:
-            error = opening_error or t_mode_error or "刷新失败"
+            error = opening_error or t_mode_error or ds_error or "刷新失败"
             st.warning(f"手动刷新失败：{error[-180:]}")
 
     render_t_mode_live_refresh()
