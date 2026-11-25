@@ -759,7 +759,11 @@ def calculate_precise_intraday_plan(
     daily_map = daily_map or {}
     location_score = safe_float(daily_map.get("location_score", 50), 50)
     daily_bias = str(daily_map.get("daily_bias", "数据不足"))
-    if location_score <= 35 and daily_bias not in {"偏弱", "高开回落"}:
+    break_state = daily_map.get("break_state")
+    downward_break = break_state == "向下破位已确认"
+    if downward_break:
+        path = "先卖后买"
+    elif location_score <= 35 and daily_bias not in {"偏弱", "高开回落"}:
         path = "先买后卖"
     elif location_score >= 65 or daily_bias in {"偏弱", "高开回落"}:
         path = "先卖后买"
@@ -805,20 +809,6 @@ def calculate_precise_intraday_plan(
         buy_center = min(current_price, max(buy_center, current_price * (1 - short_move_pct / 100)))
         sell_center = buy_center * (1 + target_spread_pct / 100)
 
-    probability, sample_count = _historical_cycle_probability(
-        work, target_date, latest, path, target_spread_pct, cycle_horizon,
-    )
-    if sample_count < 3:
-        ratio = reachable_pct / target_spread_pct if target_spread_pct > 0 else 0
-        probability = min(0.80, max(0.20, 0.50 + (ratio - 1) * 0.25))
-    if safe_float(volume_indicators.get("rvol", 0)) < 0.7:
-        probability -= 0.08
-    if path == "先买后卖" and vdi < -0.25:
-        probability -= 0.10
-    if path == "先卖后买" and vdi > 0.35:
-        probability -= 0.10
-    probability = min(0.95, max(0.05, probability))
-
     tick = 0.01
     total_width = max(tick, min(current_price * 0.0008, max(tick, current_price * sigma_pct / 100 * 0.15)))
     buy_low = round(buy_center - total_width / 2, 2)
@@ -841,12 +831,42 @@ def calculate_precise_intraday_plan(
         daily_map,
         current_price,
     )
+    if downward_break:
+        # Use observed post-break trading levels, not a synthetic minimum spread.
+        local_pressure = min(
+            (price for price in (recent_high, rolling_vwap) if price > current_price),
+            default=0.0,
+        )
+        local_support = recent_low if 0 < recent_low <= current_price else 0.0
+        guarded = {
+            "support": round(local_support, 2), "pressure": round(local_pressure, 2),
+            "buy_low": round(local_support, 2), "buy_high": round(min(current_price, local_support + total_width), 2),
+            "sell_low": round(max(current_price, local_pressure - total_width), 2),
+            "sell_high": round(local_pressure, 2),
+        }
+        guard_meta = {"daily_guard": "跌破全天支撑，改用近期分时", "daily_role": "等待反抽，原支撑仅作参考"}
     buy_low = safe_float(guarded.get("buy_low", buy_low))
     buy_high = safe_float(guarded.get("buy_high", buy_high))
     sell_low = safe_float(guarded.get("sell_low", sell_low))
     sell_high = safe_float(guarded.get("sell_high", sell_high))
 
-    net_space_pct = max(0.0, (sell_low / max(buy_high, tick) - 1) * 100 - cost_pct)
+    usable_zone = 0 < buy_low <= buy_high < sell_low <= sell_high
+    gross_space_pct = (sell_low / buy_high - 1) * 100 if usable_zone else 0.0
+    net_space_pct = max(0.0, gross_space_pct - cost_pct)
+    probability, sample_count = 0.0, 0
+    if usable_zone:
+        scoring_spread = gross_space_pct if downward_break else target_spread_pct
+        probability, sample_count = _historical_cycle_probability(
+            work, target_date, latest, path, scoring_spread, cycle_horizon,
+        )
+        if sample_count < 3:
+            ratio = reachable_pct / scoring_spread if scoring_spread > 0 else 0
+            probability = 0.50 + (ratio - 1) * 0.25
+            probability = min(0.80, max(0.20, probability))
+        probability -= 0.08 if safe_float(volume_indicators.get("rvol", 0)) < 0.7 else 0
+        if (path == "先买后卖" and vdi < -0.25) or (path == "先卖后买" and vdi > 0.35):
+            probability -= 0.10
+        probability = min(0.95, max(0.05, probability))
     enough_space = reachable_pct >= minimum_gross_pct and net_space_pct >= 0.20
     confirmed = bool(confirmation["sell"] if path == "先卖后买" else confirmation["buy"])
     strong_day_sell_block = (
@@ -865,7 +885,9 @@ def calculate_precise_intraday_plan(
         else "止跌确认" if confirmed
         else "等待止跌确认"
     )
-    if not enough_space:
+    if not usable_zone:
+        execution = "不做T：近期分时尚未形成有效区间"
+    elif not enough_space:
         execution = "不做T：可达空间不足以覆盖成本和目标收益"
     elif probability < 0.55:
         execution = "不做T：正确顺序闭环概率不足55%"
@@ -882,10 +904,10 @@ def calculate_precise_intraday_plan(
     adjusted.update({
         "support": round(safe_float(guarded.get("support", levels.get("support", buy_low))), 2),
         "pressure": round(safe_float(guarded.get("pressure", levels.get("pressure", sell_high))), 2),
-        "buy_low": min(buy_low, buy_high),
-        "buy_high": max(buy_low, buy_high),
-        "sell_low": min(sell_low, sell_high),
-        "sell_high": max(sell_low, sell_high),
+        "buy_low": buy_low if usable_zone else 0.0,
+        "buy_high": buy_high if usable_zone else 0.0,
+        "sell_low": sell_low if usable_zone else 0.0,
+        "sell_high": sell_high if usable_zone else 0.0,
     })
     meta = {
         "日内路径建议": path,
@@ -1290,8 +1312,8 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             "操作": precise_meta.get("执行状态", action_text(current_price, levels)),
             "支撑位": levels["support"],
             "压力位": levels["pressure"],
-            "买进区间": f"{levels['buy_low']}-{levels['buy_high']}",
-            "卖出区间": f"{levels['sell_low']}-{levels['sell_high']}",
+            "买进区间": f"{levels['buy_low']}-{levels['buy_high']}" if levels["buy_low"] > 0 else "-",
+            "卖出区间": f"{levels['sell_low']}-{levels['sell_high']}" if levels["sell_low"] > 0 else "-",
             "昨收": round(prev_close, 3),
             "昨高": round(prev_high, 3),
             "昨低": round(prev_low, 3),

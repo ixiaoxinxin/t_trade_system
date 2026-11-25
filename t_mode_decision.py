@@ -308,6 +308,7 @@ def build_t_mode_decisions(
         rows.append({
             "刷新时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "run_id": run_id,
+            "区间计算时间": first_text(row, ["刷新时间"], ""),
             "股票代码": code,
             "股票名称": name,
             "推荐模式": decision["推荐模式"],

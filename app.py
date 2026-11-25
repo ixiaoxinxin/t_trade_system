@@ -2478,6 +2478,7 @@ def render_t_holding_cards(
 
     cards = []
     holding_items = list(fixed_holding_name_map().items())
+    st.caption(f"共 {len(holding_items)} 只固定持仓")
     for code, configured_name in holding_items:
         decision = latest_row(decision_df, code)
         levels = latest_row(levels_df, code)
@@ -2486,11 +2487,11 @@ def render_t_holding_cards(
         name = value(decision, "股票名称", default=value(levels, "股票名称", default=configured_name))
         mode = value(decision, "日内路径", "推荐模式", default="待刷新")
         strength = value(decision, "执行置信度", "推荐强度", default="-")
-        current_price = value(decision, "当前价", default=value(levels, "当前价"))
+        current_price = value(levels, "当前价", default=value(decision, "当前价"))
         support = value(levels, "支撑位", default=value(decision, "支撑位", "风险线"))
         pressure = value(levels, "压力位", default=value(decision, "压力位"))
-        buy_range = value(decision, "买入区间", default=value(levels, "买进区间"))
-        sell_range = value(decision, "卖出区间", default=value(levels, "卖出区间"))
+        buy_range = value(levels, "买进区间", default=value(decision, "买入区间"))
+        sell_range = value(levels, "卖出区间", default=value(decision, "卖出区间"))
         risk_line = value(decision, "风险线", default=support)
         trigger = value(decision, "触发条件", "模式短句", default=value(levels, "AI辅助", default="请刷新当日行情"))
         operation = value(levels, "操作", default=mode)
@@ -2584,23 +2585,31 @@ def render_t_holding_cards(
         weight_text = f"{volume_weight}%" if volume_weight != "-" else "-"
         vwap_text = f"{vwap_deviation}%" if vwap_deviation != "-" else "-"
 
-        if execution_state.startswith("不做T") or mode == "不做T":
-            fallback_now = "现在不操作"
-        elif execution_state.startswith("等待"):
-            fallback_now = "先等确认"
-        elif mode == "先卖后买":
-            fallback_now = f"到 {sell_range} 卖，回落 {buy_range} 买回"
-        elif mode == "先买后卖":
-            fallback_now = f"到 {buy_range} 买，反弹 {sell_range} 卖"
+        as_of = market_now.replace(tzinfo=None)
+        paired = bool(levels and decision and value(decision, "区间计算时间") == value(levels, "刷新时间"))
+        fresh = pd.notna(repair_asof) and repair_asof.date() == as_of.date() and abs(
+            (as_of - repair_asof).total_seconds()
+        ) <= 120 and market_now.strftime("%H:%M") <= valid_until
+        inside_session = ("09:30" <= market_now.strftime("%H:%M") < "11:30"
+                          or "13:00" <= market_now.strftime("%H:%M") < "15:00")
+        ready = paired and fresh and inside_session
+        executable = ready and mode in {"先买后卖", "先卖后买"} and execution_state.startswith("可执行")
+        risk_signal = value(decision, "卖点信号")
+        if not inside_session:
+            now_action = "非交易时段，区间仅作参考"
+        elif not fresh:
+            now_action = "行情或区间已过期，等待刷新"
+        elif not paired:
+            now_action = "正在同步当次区间与判断"
+        elif risk_signal in {"止损", "清仓"}:
+            now_action = f"风控拦截：{risk_signal}信号"
+        elif not executable:
+            now_action = execution_state if execution_state != "等待刷新" else trigger
         else:
-            fallback_now = "现在不操作"
-        ds_time = pd.to_datetime(ds_now_time, errors="coerce")
-        ds_is_today = pd.notna(ds_time) and ds_time.date() == datetime.now().date()
-        now_action = ds_now_action if ds_is_today and ds_now_action not in {"", "-"} else fallback_now
-        fallback_buy = f"最好在 {buy_range} 止跌后买"
-        fallback_sell = f"到 {sell_range} 滞涨后卖"
-        buy_action = ds_buy_action if ds_is_today and ds_buy_action not in {"", "-"} else fallback_buy
-        sell_action = ds_sell_action if ds_is_today and ds_sell_action not in {"", "-"} else fallback_sell
+            now_action = f"{mode}，到区间再确认"
+        buy_action = f"到 {buy_range} 看止跌" if executable else f"仅观察：{buy_range}"
+        sell_action = f"到 {sell_range} 看滞涨" if executable else f"仅观察：{sell_range}"
+        zone_label = "计划" if executable else "参考"
 
         close_time = pd.to_datetime(value(holding_period, "生成时间", default=""), errors="coerce")
         close_is_today = pd.notna(close_time) and close_time.date() == datetime.now().date()
@@ -2658,18 +2667,19 @@ def render_t_holding_cards(
             f'{repair_html}'
             f'<div class="holding-now"><b>现在</b><strong>{safe_text(now_action)}</strong><p><em>买</em>{safe_text(buy_action)}</p><p><em>卖</em>{safe_text(sell_action)}</p></div>'
             '<div class="holding-keydata">'
-            f'<span><b>买点</b><strong>{safe_text(buy_range)}</strong></span>'
-            f'<span><b>卖点</b><strong>{safe_text(sell_range)}</strong></span>'
+            f'<span><b>{zone_label}买区</b><strong>{safe_text(buy_range)}</strong></span>'
+            f'<span><b>{zone_label}卖区</b><strong>{safe_text(sell_range)}</strong></span>'
             f'<span><b>支撑</b><strong>{safe_text(support)}</strong></span>'
             f'<span><b>压力</b><strong>{safe_text(pressure)}</strong></span>'
             '</div>'
             f'<div class="holding-overnight"><b>收盘</b><strong>{safe_text(overnight_action)}</strong></div>'
             '<details class="holding-details"><summary>查看依据</summary>'
             f'<div class="holding-summary">{summary}</div>'
-            f'<div class="holding-zones"><span>可信买点区间<strong>{safe_text(buy_range)}</strong></span><span>可信卖点区间<strong>{safe_text(sell_range)}</strong></span></div>'
+            f'<div class="holding-zones"><span>全天参考买区<strong>{safe_text(value(levels, "全天合理买区"))}</strong></span><span>全天参考卖区<strong>{safe_text(value(levels, "全天合理卖区"))}</strong></span></div>'
             f'<div class="holding-levels">{key_levels}</div>'
             f'<div class="holding-results"><span>执行状态<strong>{safe_text(execution_state)}</strong></span><span>闭环概率<strong>{safe_text(cycle_probability)}%</strong></span><span>预计净空间<strong>{safe_text(net_space)}%</strong></span><span>有效至<strong>{safe_text(valid_until)}</strong></span></div>'
-            f'<p><b>盘中DS：</b>{safe_text(ds_now_reason)} · 置信度{safe_text(ds_now_confidence)} · {safe_text(ds_now_time)}</p>'
+            f'<p><b>盘中DS历史复核：</b>{safe_text(ds_now_time)} · {safe_text(ds_now_action)} · {safe_text(ds_now_reason)} · 置信度{safe_text(ds_now_confidence)}</p>'
+            f'<p>买：{safe_text(ds_buy_action)} · 卖：{safe_text(ds_sell_action)}</p>'
             f'<p><b>收盘DS：</b>{safe_text(close_reason)} · 置信度{safe_text(close_confidence)} · 最晚退出{safe_text(close_deadline)}</p>'
             f'{commodity_html}'
             '<div class="holding-timeframes">'

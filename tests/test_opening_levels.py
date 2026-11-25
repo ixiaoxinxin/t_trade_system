@@ -219,6 +219,27 @@ class OpeningLevelsTest(unittest.TestCase):
 
         self.assertTrue(meta["执行状态"].startswith("不做T"))
 
+    def test_confirmed_break_uses_observed_levels_instead_of_old_buy_zone(self):
+        prices = [39.55, 39.49, 39.61, 39.65, 39.56] * 6
+        minute_df = pd.DataFrame({
+            "datetime": pd.date_range("2026-11-25 13:01", periods=30, freq="min"),
+            "close": prices, "low": [p - 0.02 for p in prices],
+            "high": [p + 0.02 for p in prices], "volume": [100] * 30,
+        })
+        old = {"support": 40.30, "pressure": 40.96, "buy_low": 40.15, "buy_high": 40.17,
+               "sell_low": 40.33, "sell_high": 40.35}
+        daily = {**old, "break_state": "向下破位已确认", "fair_value": 40.87,
+                 "opening_vwap": 40.50, "daily_bias": "低开修复", "daily_location": "低位",
+                 "location_score": 0}
+        levels, meta = calculate_precise_intraday_plan(
+            minute_df, "2026-11-25", 39.56, old, {"rvol": 1.0}, {}, {},
+            {"median_cost_pct": 0.21}, daily,
+        )
+        self.assertLessEqual(levels["buy_high"], 39.56)
+        self.assertLess(levels["buy_high"], levels["sell_low"])
+        self.assertLess(levels["pressure"], 40.30)
+        self.assertEqual(meta["日内路径建议"], "先卖后买")
+
 
 if __name__ == "__main__":
     unittest.main()
