@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import time
 import urllib.request
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -21,6 +23,7 @@ from data_provider import get_all_stocks, get_stock_daily, get_stock_minute, get
 from fixed_holdings import FIXED_HOLDINGS
 from llm_labeler import load_local_env
 from mobile_push import build_mobile_opening_levels_html, send_pushplus_message
+from opening_repair import load_opening_repair, opening_repair, record_opening_repair
 from personal_t_calibration import apply_personal_calibration, load_personal_profile
 
 
@@ -1259,6 +1262,26 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
         if commodity_symbols:
             level_basis = f"{level_basis} + 外部商品小幅校正"
         level_basis = f"{level_basis} + 成交密集区/VWAP/闭环可达率"
+        china_now = datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
+        quote_stamp = pd.to_datetime(f"{quote_date} {quote.get('行情时间', '')}", errors="coerce")
+        repair = {}
+        if pd.notna(quote_stamp) and quote_stamp.date() == china_now.date():
+            fresh_price = safe_float(quote.get("最新价", 0))
+            if not timedelta(0) <= china_now - quote_stamp <= timedelta(minutes=2):
+                fresh_price = 0
+            if fresh_price > 0:
+                fresh_price = max(fresh_price, safe_float(quote.get("卖一", 0)))
+            repair = opening_repair(
+                minute_df, china_now, prev_close, safe_float(quote.get("今开", 0)),
+                fresh_price, levels["pressure"], trade["median_cost_pct"],
+            )
+            try:
+                if repair["首次观察时间"] or repair["首次修复时间"]:
+                    record_opening_repair(quote_date, code, repair)
+                elif china_now.hour >= 10 and repair["修复行情截至"] != "10:00":
+                    repair = load_opening_repair(quote_date, code) or repair
+            except (OSError, sqlite3.Error) as exc:
+                print(f"{code} 开盘修复存档失败：{exc}")
         row = {
             "刷新时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "股票代码": code,
@@ -1280,6 +1303,7 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             **commodity_meta,
             **personal_meta,
             **precise_meta,
+            **repair,
             "全天定性": daily_map["daily_bias"],
             "全天位置": daily_map["daily_location"],
             "全天位置分": daily_map["location_score"],

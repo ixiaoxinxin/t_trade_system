@@ -6,6 +6,7 @@
 from pathlib import Path
 from html import escape
 from datetime import datetime
+from zoneinfo import ZoneInfo
 import os
 import subprocess
 import sys
@@ -2548,6 +2549,37 @@ def render_t_holding_cards(
         daily_location_score = value(levels, "全天位置分", default="-")
         daily_fair = value(levels, "全天中枢", default="-")
         daily_structure = value(levels, "结构状态", default="等待生成")
+        repair_state = value(levels, "开盘修复", default="")
+        repair_time = value(levels, "首次修复时间", default="")
+        repair_end = value(levels, "修复撤销时间", default="")
+        repair_space = value(levels, "修复剩余净空间", default="")
+        repair_outcome = value(levels, "修复回放结果", default="")
+        repair_html = ""
+        market_now = datetime.now(ZoneInfo("Asia/Shanghai"))
+        repair_asof = pd.to_datetime(value(levels, "实时行情时间", default=""), errors="coerce")
+        if repair_state and pd.notna(repair_asof) and repair_asof.date() == market_now.date():
+            detail = []
+            watch_time = value(levels, "首次观察时间", default="")
+            if watch_time:
+                detail.append(f"首次观察 {watch_time}")
+            if repair_time:
+                detail.append(f"首次确认 {repair_time}")
+            if repair_end:
+                detail.append(f"撤销 {repair_end}")
+            if market_now.strftime("%H:%M") < "10:00":
+                repair_data_time = value(levels, "修复行情截至", default="")
+                if repair_data_time:
+                    detail.append(f"分时截至 {repair_data_time}")
+                if repair_space:
+                    detail.append(f"估算剩余净空间 {repair_space}%")
+                if mode == "不做T" or not execution_state.startswith("可执行"):
+                    detail.append(f"未放行：{trigger}")
+            elif repair_outcome:
+                detail.append(f"开盘回顾 · 模拟跟踪：{repair_outcome}")
+            repair_html = (
+                f'<div class="holding-day-map"><b>开盘走势</b><strong>{safe_text(repair_state)}</strong>'
+                f'<span>{safe_text(" · ".join(detail))}</span></div>'
+            )
         rvol_text = f"{rvol}x" if rvol != "-" else "-"
         weight_text = f"{volume_weight}%" if volume_weight != "-" else "-"
         vwap_text = f"{vwap_deviation}%" if vwap_deviation != "-" else "-"
@@ -2623,6 +2655,7 @@ def render_t_holding_cards(
             f'<time class="holding-refresh">刷新 {safe_text(refresh_time_label)}</time>'
             '</h4>'
             f'<div class="holding-day-map"><b>全天</b><strong>{safe_text(daily_bias)} · {safe_text(daily_location)}（{safe_text(daily_location_score)}）</strong><span>中枢 {safe_text(daily_fair)} · {safe_text(daily_structure)}</span></div>'
+            f'{repair_html}'
             f'<div class="holding-now"><b>现在</b><strong>{safe_text(now_action)}</strong><p><em>买</em>{safe_text(buy_action)}</p><p><em>卖</em>{safe_text(sell_action)}</p></div>'
             '<div class="holding-keydata">'
             f'<span><b>买点</b><strong>{safe_text(buy_range)}</strong></span>'
