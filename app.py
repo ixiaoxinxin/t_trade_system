@@ -2496,6 +2496,13 @@ def render_t_holding_cards(
         ai_text = value(levels, "AI辅助", default=trigger)
         basis = value(decision, "区间口径", default=value(levels, "区间口径", default="等待当日行情"))
         quote_time = value(levels, "实时行情时间", default=value(decision, "刷新时间"))
+        refresh_time = value(levels, "刷新时间", default=value(decision, "刷新时间", default=quote_time))
+        parsed_refresh_time = pd.to_datetime(refresh_time, errors="coerce")
+        refresh_time_label = (
+            parsed_refresh_time.strftime("%m-%d %H:%M:%S")
+            if pd.notna(parsed_refresh_time)
+            else refresh_time
+        )
         rvol = value(decision, "同时段量比", default=value(levels, "同时段量比"))
         vdi = value(decision, "量价方向", default=value(levels, "量价方向"))
         volume_weight = value(decision, "量能权重", default=value(levels, "量能权重"))
@@ -2610,7 +2617,11 @@ def render_t_holding_cards(
 
         cards.append(
             '<article class="holding-card">'
-            f'<h4>{safe_text(name)} <small>{safe_text(code)} · 当前 {safe_text(current_price)}</small></h4>'
+            '<h4>'
+            f'<span class="holding-name">{safe_text(name)}</span>'
+            f'<small>{safe_text(code)} · 当前 {safe_text(current_price)}</small>'
+            f'<time class="holding-refresh">刷新 {safe_text(refresh_time_label)}</time>'
+            '</h4>'
             f'<div class="holding-day-map"><b>全天</b><strong>{safe_text(daily_bias)} · {safe_text(daily_location)}（{safe_text(daily_location_score)}）</strong><span>中枢 {safe_text(daily_fair)} · {safe_text(daily_structure)}</span></div>'
             f'<div class="holding-now"><b>现在</b><strong>{safe_text(now_action)}</strong><p><em>买</em>{safe_text(buy_action)}</p><p><em>卖</em>{safe_text(sell_action)}</p></div>'
             '<div class="holding-keydata">'
@@ -2647,8 +2658,10 @@ def render_t_holding_cards(
         <style>
         .holding-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; width:100%; }
         .holding-card { border:1px solid rgba(148,163,184,.42); border-radius:8px; padding:20px; min-width:0; background:rgba(17,24,39,.2); }
-        .holding-card h4 { font-size:25px; line-height:1.2; margin:0 0 14px; letter-spacing:0; }
+        .holding-card h4 { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 10px; font-size:25px; line-height:1.2; margin:0 0 14px; letter-spacing:0; }
+        .holding-card h4 .holding-name { color:#f3f4f6; }
         .holding-card h4 small { color:#9ca3af; font-size:16px; font-weight:500; }
+        .holding-card h4 .holding-refresh { color:#6b7280; font-size:13px; font-style:normal; font-weight:500; white-space:nowrap; }
         .holding-now,.holding-overnight { border-radius:6px; padding:14px 16px; margin:10px 0; }
         .holding-day-map { padding:10px 0 12px; border-bottom:1px solid rgba(148,163,184,.22); }
         .holding-day-map b { color:#9ca3af; font-size:14px; margin-right:10px; }
