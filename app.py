@@ -2587,9 +2587,11 @@ def render_t_holding_cards(
 
         as_of = market_now.replace(tzinfo=None)
         paired = bool(levels and decision and value(decision, "区间计算时间") == value(levels, "刷新时间"))
-        fresh = pd.notna(repair_asof) and repair_asof.date() == as_of.date() and abs(
-            (as_of - repair_asof).total_seconds()
-        ) <= 120 and market_now.strftime("%H:%M") <= valid_until
+        expiry = pd.to_datetime(value(levels, "区间到期时间", default=""), errors="coerce")
+        fresh = pd.notna(repair_asof) and repair_asof.date() == as_of.date() and (
+            0 <= (as_of - repair_asof).total_seconds() <= 120
+        ) and pd.notna(expiry) and as_of < expiry
+        expiry_text = expiry.strftime("%H:%M:%S") if pd.notna(expiry) else "-"
         inside_session = ("09:30" <= market_now.strftime("%H:%M") < "11:30"
                           or "13:00" <= market_now.strftime("%H:%M") < "15:00")
         ready = paired and fresh and inside_session
@@ -2598,6 +2600,13 @@ def render_t_holding_cards(
         risk_time = value(decision, "风控行情时间", default="时间未记录")
         risk_reason = value(decision, "风控依据", default="")
         market_read = value(levels, "盘面观察", default="暂无可用分时观察")
+        current_trend = value(levels, "当前走势", default="等待确认")
+        structure_stamp = pd.to_datetime(value(levels, "走势确认时间", default=""), errors="coerce")
+        structure_reason = value(levels, "分时结构说明", default="")
+        if pd.notna(structure_stamp) and 0 <= (as_of - structure_stamp).total_seconds() < 360:
+            current_trend = f"{current_trend} · {structure_stamp:%H:%M}"
+        elif current_trend != "等待完整分时":
+            current_trend, structure_reason = "等待最新5分钟线", ""
         market_stamp = value(levels, "盘面截至", default="")
         read_time = pd.to_datetime(market_stamp, errors="coerce")
         if pd.isna(read_time) or not 0 <= (as_of - read_time).total_seconds() < 360:
@@ -2684,7 +2693,9 @@ def render_t_holding_cards(
             f'<small>{safe_text(code)} · 当前 {safe_text(current_price)}</small>'
             f'<time class="holding-refresh">刷新 {safe_text(refresh_time_label)}</time>'
             '</h4>'
-            f'<div class="holding-day-map"><b>全天</b><strong>{safe_text(daily_bias)} · {safe_text(daily_location)}（{safe_text(daily_location_score)}）</strong><span>中枢 {safe_text(daily_fair)} · {safe_text(daily_structure)}</span></div>'
+            f'<div class="holding-day-map"><b>早盘定性</b><strong>{safe_text(daily_bias)}</strong>'
+            f'<span>当前走势：{safe_text(current_trend)} · 区间有效至 {safe_text(expiry_text if buy_range != "-" and sell_range != "-" else "-")}</span>'
+            f'<span>{safe_text(structure_reason)}</span></div>'
             f'{repair_html}'
             f'<div class="holding-now"><b>执行</b><strong>{safe_text(now_action)}</strong>'
             f'<p><em>盘面</em>{safe_text(market_read)}</p><p><em>空间</em>{safe_text(space_read)}</p>'
@@ -2698,6 +2709,7 @@ def render_t_holding_cards(
             '</div>'
             f'<div class="holding-overnight"><b>收盘</b><strong>{safe_text(overnight_action)}</strong></div>'
             '<details class="holding-details"><summary>查看依据</summary>'
+            f'<p>早盘地图：中枢 {safe_text(daily_fair)} · {safe_text(daily_location)}（{safe_text(daily_location_score)}） · {safe_text(daily_structure)}</p>'
             f'<div class="holding-summary">{summary}</div>'
             f'<div class="holding-zones"><span>全天参考买区<strong>{safe_text(value(levels, "全天合理买区"))}</strong></span><span>全天参考卖区<strong>{safe_text(value(levels, "全天合理卖区"))}</strong></span></div>'
             f'<div class="holding-levels">{key_levels}</div>'

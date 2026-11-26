@@ -22,6 +22,7 @@ from daily_price_map import blend_execution_with_daily_map, build_daily_price_ma
 from data_provider import get_all_stocks, get_stock_daily, get_stock_minute, get_stock_realtime_quote
 from fixed_holdings import FIXED_HOLDINGS
 from intraday_recovery import recovery_snapshot
+from intraday_structure import current_structure
 from llm_labeler import load_local_env
 from mobile_push import build_mobile_opening_levels_html, send_pushplus_message
 from opening_repair import load_opening_repair, opening_repair, record_opening_repair
@@ -712,6 +713,7 @@ def calculate_precise_intraday_plan(
     multi_timeframe: dict[str, Any],
     trade_summary: dict[str, Any],
     daily_map: dict[str, Any] | None = None,
+    market_as_of: datetime | None = None,
 ) -> tuple[dict[str, float], dict[str, Any]]:
     """Convert broad technical levels into a short-lived, cost-aware intraday T plan."""
     fallback = {
@@ -742,6 +744,9 @@ def calculate_precise_intraday_plan(
     requested = pd.to_datetime(quote_date, errors="coerce")
     target_date = requested.date() if pd.notna(requested) else work["datetime"].dt.date.max()
     today = work[work["datetime"].dt.date.eq(target_date)].copy()
+    if market_as_of is not None:
+        today = today[today["datetime"].le(pd.Timestamp(market_as_of).floor("min"))]
+        work = work[work["datetime"].le(pd.Timestamp(market_as_of).floor("min"))]
     if len(today) < 3:
         return levels, fallback
 
@@ -762,7 +767,15 @@ def calculate_precise_intraday_plan(
     daily_bias = str(daily_map.get("daily_bias", "数据不足"))
     break_state = daily_map.get("break_state")
     downward_break = break_state == "向下破位已确认"
-    if downward_break:
+    structure = current_structure(today, market_as_of, current_price) if market_as_of is not None else {}
+    phase = structure.get("state")
+    if phase == "偏强":
+        path = "先买后卖"
+    elif phase == "偏弱":
+        path = "先卖后买"
+    elif phase == "震荡" and "support" in structure:
+        path = "先买后卖" if current_price - structure["support"] <= structure["pressure"] - current_price else "先卖后买"
+    elif downward_break:
         path = "先卖后买"
     elif location_score <= 35 and daily_bias not in {"偏弱", "高开回落"}:
         path = "先买后卖"
@@ -832,7 +845,10 @@ def calculate_precise_intraday_plan(
         daily_map,
         current_price,
     )
-    if downward_break:
+    if structure:
+        guarded = {key: structure.get(key, 0.0) for key in ("support", "pressure", "buy_low", "buy_high", "sell_low", "sell_high")}
+        guard_meta = {"daily_guard": "早盘定性仅供参考", "daily_role": structure["reason"]}
+    elif downward_break:
         # Use observed post-break trading levels, not a synthetic minimum spread.
         local_pressure = min(
             (price for price in (recent_high, rolling_vwap) if price > current_price),
@@ -856,7 +872,7 @@ def calculate_precise_intraday_plan(
     net_space_pct = max(0.0, gross_space_pct - cost_pct)
     probability, sample_count = 0.0, 0
     if usable_zone:
-        scoring_spread = gross_space_pct if downward_break else target_spread_pct
+        scoring_spread = gross_space_pct if structure or downward_break else target_spread_pct
         probability, sample_count = _historical_cycle_probability(
             work, target_date, latest, path, scoring_spread, cycle_horizon,
         )
@@ -871,12 +887,12 @@ def calculate_precise_intraday_plan(
     enough_space = reachable_pct >= minimum_gross_pct and net_space_pct >= 0.20
     confirmed = bool(confirmation["sell"] if path == "先卖后买" else confirmation["buy"])
     strong_day_sell_block = (
-        path == "先卖后买"
+        not structure and path == "先卖后买"
         and daily_bias == "偏强"
         and str(daily_map.get("break_state", "")) != "向下破位已确认"
     )
     weak_day_buy_block = (
-        path == "先买后卖"
+        not structure and path == "先买后卖"
         and daily_bias in {"偏弱", "高开回落"}
         and str(daily_map.get("break_state", "")) != "向上突破已确认"
     )
@@ -886,7 +902,9 @@ def calculate_precise_intraday_plan(
         else "止跌确认" if confirmed
         else "等待止跌确认"
     )
-    if not usable_zone:
+    if structure and not usable_zone:
+        execution = f"不做T：{structure['reason']}" if "support" not in structure else "不做T：分时区间太窄"
+    elif not usable_zone:
         execution = "不做T：近期分时尚未形成有效区间"
     elif not enough_space:
         execution = "不做T：可达空间不足以覆盖成本和目标收益"
@@ -896,6 +914,8 @@ def calculate_precise_intraday_plan(
         execution = "不做T：强势日未确认转弱，避免卖飞"
     elif weak_day_buy_block:
         execution = "不做T：弱势日未确认转强，避免买贵"
+    elif structure and not (buy_low <= current_price <= buy_high if path == "先买后卖" else sell_low <= current_price <= sell_high):
+        execution = "等待价格进入买区" if path == "先买后卖" else "等待价格进入卖区"
     elif not confirmed:
         execution = required_confirmation
     else:
@@ -917,6 +937,10 @@ def calculate_precise_intraday_plan(
         "预计净空间": round(net_space_pct, 2),
         "最低毛价差": round(minimum_gross_pct, 2),
         "有效至": (latest + timedelta(minutes=2)).strftime("%H:%M"),
+        "区间到期时间": (latest + timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M:%S"),
+        "当前走势": phase or "",
+        "走势确认时间": structure.get("time", ""),
+        "分时结构说明": structure.get("reason", ""),
         "有效分钟": 2,
         "盘中阶段": session["name"],
         "3分钟确认": required_confirmation,
@@ -1270,6 +1294,7 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
         commodity_symbols = linked_symbols(code, name, sector_name)
         levels, commodity_meta = apply_commodity_guidance(levels, commodity_guidance, commodity_symbols)
         levels, personal_meta = apply_personal_calibration(levels, personal_profile)
+        china_now = datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
         levels, precise_meta = calculate_precise_intraday_plan(
             minute_df,
             quote_date,
@@ -1280,12 +1305,15 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             multi_timeframe,
             trade,
             daily_map,
+            market_as_of=china_now,
         )
         multi_timeframe["levels"] = levels
         if commodity_symbols:
             level_basis = f"{level_basis} + 外部商品小幅校正"
-        level_basis = f"{level_basis} + 成交密集区/VWAP/闭环可达率"
-        china_now = datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
+        if precise_meta.get("当前走势"):
+            level_basis = "本时段5分钟结构 + 最新价位置 + 闭环可达率"
+        else:
+            level_basis = f"{level_basis} + 成交密集区/VWAP/闭环可达率"
         quote_stamp = pd.to_datetime(f"{quote_date} {quote.get('行情时间', '')}", errors="coerce")
         repair = {}
         recovery = {}

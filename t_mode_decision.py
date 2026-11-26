@@ -400,7 +400,8 @@ def run_t_mode_decision() -> pd.DataFrame:
         opening = latest_by_code(opening_df)
         if not df.empty and not opening.empty:
             observations = opening.set_index("股票代码").to_dict("index")
-            keys = ["盘面观察", "盘面截至", "修复确认时间", "盘面最近压力", "盘面剩余净空间", "闭环样本数"]
+            keys = ["盘面观察", "盘面截至", "修复确认时间", "盘面最近压力", "盘面剩余净空间", "闭环样本数",
+                    "当前走势", "走势确认时间", "分时结构说明", "区间到期时间"]
             records = []
             for row in df.to_dict("records"):
                 code, snapshot = row["股票代码"], row["区间计算时间"]
