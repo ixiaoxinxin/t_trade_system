@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any
 import pandas as pd
 
 from common import normalize_code, safe_float
+from intraday_recovery import record_decisions
 
 
 OPENING_LEVELS_FILE = Path("output/opening_levels.csv")
@@ -352,6 +354,8 @@ def build_t_mode_decisions(
             "压力位": first_float(row, ["压力位", "买点上限"]),
             "买点状态": first_text(row, ["买点状态", "操作"], ""),
             "卖点信号": first_text(row, ["卖点信号", "卖出信号"], ""),
+            "风控行情时间": first_text(row, ["实时行情时间_信号"], ""),
+            "风控依据": first_text(row, ["卖点理由", "卖出理由"], ""),
             "市场环境": context["市场环境"],
             "风险等级": context["风险等级"],
             "板块资金方向": context["资金流入方向"],
@@ -382,8 +386,9 @@ def write_report(df: pd.DataFrame) -> None:
 
 
 def run_t_mode_decision() -> pd.DataFrame:
+    opening_df = read_csv(OPENING_LEVELS_FILE)
     df = build_t_mode_decisions(
-        read_csv(OPENING_LEVELS_FILE),
+        opening_df,
         read_csv(FIXED_HOLDINGS_SIGNAL_FILE),
         read_csv(MARKET_ENV_FILE),
         read_csv(SECTOR_FLOW_FILE),
@@ -391,6 +396,21 @@ def run_t_mode_decision() -> pd.DataFrame:
     )
     OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
+    try:
+        opening = latest_by_code(opening_df)
+        if not df.empty and not opening.empty:
+            observations = opening.set_index("股票代码").to_dict("index")
+            keys = ["盘面观察", "盘面截至", "修复确认时间", "盘面最近压力", "盘面剩余净空间", "闭环样本数"]
+            records = []
+            for row in df.to_dict("records"):
+                code, snapshot = row["股票代码"], row["区间计算时间"]
+                observation = observations.get(code, {})
+                if snapshot and observation.get("刷新时间") == snapshot:
+                    fields = {key: observation[key] for key in keys if key in observation and pd.notna(observation[key])}
+                    records.append((snapshot, code, {**row, **fields}))
+            record_decisions(records)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"逐股判断留档失败：{exc}")
     write_report(df)
     print(f"做T模式决策已生成：{OUTPUT_CSV}")
     if not df.empty:

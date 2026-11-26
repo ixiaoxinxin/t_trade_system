@@ -21,6 +21,7 @@ from commodity_guidance import apply_commodity_guidance, linked_symbols, load_co
 from daily_price_map import blend_execution_with_daily_map, build_daily_price_map
 from data_provider import get_all_stocks, get_stock_daily, get_stock_minute, get_stock_realtime_quote
 from fixed_holdings import FIXED_HOLDINGS
+from intraday_recovery import recovery_snapshot
 from llm_labeler import load_local_env
 from mobile_push import build_mobile_opening_levels_html, send_pushplus_message
 from opening_repair import load_opening_repair, opening_repair, record_opening_repair
@@ -1287,12 +1288,14 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
         china_now = datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
         quote_stamp = pd.to_datetime(f"{quote_date} {quote.get('行情时间', '')}", errors="coerce")
         repair = {}
+        recovery = {}
         if pd.notna(quote_stamp) and quote_stamp.date() == china_now.date():
             fresh_price = safe_float(quote.get("最新价", 0))
             if not timedelta(0) <= china_now - quote_stamp <= timedelta(minutes=2):
                 fresh_price = 0
             if fresh_price > 0:
                 fresh_price = max(fresh_price, safe_float(quote.get("卖一", 0)))
+                recovery = recovery_snapshot(minute_df, china_now, fresh_price, trade["median_cost_pct"])
             repair = opening_repair(
                 minute_df, china_now, prev_close, safe_float(quote.get("今开", 0)),
                 fresh_price, levels["pressure"], trade["median_cost_pct"],
@@ -1326,6 +1329,7 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             **personal_meta,
             **precise_meta,
             **repair,
+            **recovery,
             "全天定性": daily_map["daily_bias"],
             "全天位置": daily_map["daily_location"],
             "全天位置分": daily_map["location_score"],

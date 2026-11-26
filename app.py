@@ -2595,6 +2595,27 @@ def render_t_holding_cards(
         ready = paired and fresh and inside_session
         executable = ready and mode in {"先买后卖", "先卖后买"} and execution_state.startswith("可执行")
         risk_signal = value(decision, "卖点信号")
+        risk_time = value(decision, "风控行情时间", default="时间未记录")
+        risk_reason = value(decision, "风控依据", default="")
+        market_read = value(levels, "盘面观察", default="暂无可用分时观察")
+        market_stamp = value(levels, "盘面截至", default="")
+        read_time = pd.to_datetime(market_stamp, errors="coerce")
+        if pd.isna(read_time) or not 0 <= (as_of - read_time).total_seconds() < 360:
+            market_read = "等待最新分时"
+            space_read = "暂无可用估算"
+        else:
+            pressure_read = value(levels, "盘面最近压力", default="")
+            space = value(levels, "盘面剩余净空间", default="")
+            space_read = "上方暂无可验证压力，不估算" if not space else (
+                f"至 {pressure_read} 估算净空间 {space}%"
+                if safe_float(space) >= 0.20 else f"至 {pressure_read} 净空间仅 {space}%，不足"
+            )
+        count_text = value(levels, "闭环样本数", default="")
+        confidence_label = "闭环概率"
+        confidence_text = f"{cycle_probability}%"
+        if count_text and safe_float(count_text) < 3:
+            confidence_label = "参考分"
+            confidence_text = f"{cycle_probability} 分 · 历史样本仅 {int(safe_float(count_text))} 个"
         if not inside_session:
             now_action = "非交易时段，区间仅作参考"
         elif not fresh:
@@ -2665,7 +2686,10 @@ def render_t_holding_cards(
             '</h4>'
             f'<div class="holding-day-map"><b>全天</b><strong>{safe_text(daily_bias)} · {safe_text(daily_location)}（{safe_text(daily_location_score)}）</strong><span>中枢 {safe_text(daily_fair)} · {safe_text(daily_structure)}</span></div>'
             f'{repair_html}'
-            f'<div class="holding-now"><b>现在</b><strong>{safe_text(now_action)}</strong><p><em>买</em>{safe_text(buy_action)}</p><p><em>卖</em>{safe_text(sell_action)}</p></div>'
+            f'<div class="holding-now"><b>执行</b><strong>{safe_text(now_action)}</strong>'
+            f'<p><em>盘面</em>{safe_text(market_read)}</p><p><em>空间</em>{safe_text(space_read)}</p>'
+            f'<p><em>风控</em>{safe_text(risk_signal)} · {safe_text(risk_time)} {safe_text(risk_reason)}</p>'
+            f'<p><em>买</em>{safe_text(buy_action)}</p><p><em>卖</em>{safe_text(sell_action)}</p></div>'
             '<div class="holding-keydata">'
             f'<span><b>{zone_label}买区</b><strong>{safe_text(buy_range)}</strong></span>'
             f'<span><b>{zone_label}卖区</b><strong>{safe_text(sell_range)}</strong></span>'
@@ -2677,7 +2701,7 @@ def render_t_holding_cards(
             f'<div class="holding-summary">{summary}</div>'
             f'<div class="holding-zones"><span>全天参考买区<strong>{safe_text(value(levels, "全天合理买区"))}</strong></span><span>全天参考卖区<strong>{safe_text(value(levels, "全天合理卖区"))}</strong></span></div>'
             f'<div class="holding-levels">{key_levels}</div>'
-            f'<div class="holding-results"><span>执行状态<strong>{safe_text(execution_state)}</strong></span><span>闭环概率<strong>{safe_text(cycle_probability)}%</strong></span><span>预计净空间<strong>{safe_text(net_space)}%</strong></span><span>有效至<strong>{safe_text(valid_until)}</strong></span></div>'
+            f'<div class="holding-results"><span>执行状态<strong>{safe_text(execution_state)}</strong></span><span>{confidence_label}<strong>{safe_text(confidence_text)}</strong></span><span>预计净空间<strong>{safe_text(net_space)}%</strong></span><span>有效至<strong>{safe_text(valid_until)}</strong></span></div>'
             f'<p><b>盘中DS历史复核：</b>{safe_text(ds_now_time)} · {safe_text(ds_now_action)} · {safe_text(ds_now_reason)} · 置信度{safe_text(ds_now_confidence)}</p>'
             f'<p>买：{safe_text(ds_buy_action)} · 卖：{safe_text(ds_sell_action)}</p>'
             f'<p><b>收盘DS：</b>{safe_text(close_reason)} · 置信度{safe_text(close_confidence)} · 最晚退出{safe_text(close_deadline)}</p>'
@@ -2891,6 +2915,11 @@ def render_t_mode_panel() -> None:
 
     render_t_mode_live_refresh()
     render_morning_map_backtest()
+    market_date = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    recovery_report = Path(f"output/backtests/intraday_recovery_{market_date}.md")
+    if recovery_report.is_file():
+        with st.expander("早盘修复指标回放", expanded=False):
+            st.markdown(recovery_report.read_text(encoding="utf-8"))
 
     if t_mode_decision_df.empty and opening_levels_df.empty:
         st.info("暂无做T模式，请先刷新开盘T区间和持仓买卖点。")

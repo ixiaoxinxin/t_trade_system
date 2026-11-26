@@ -8,3 +8,4 @@ cache/minute/*.csv
 docs/.obsidian/
 logs/
 output/opening_repair.sqlite3*
+output/intraday_recovery.sqlite3*
