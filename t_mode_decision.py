@@ -395,7 +395,12 @@ def run_t_mode_decision() -> pd.DataFrame:
         read_csv(TRADE_RECORD_FILE),
     )
     OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
+    temp_csv = OUTPUT_CSV.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        df.to_csv(temp_csv, index=False, encoding="utf-8-sig")
+        temp_csv.replace(OUTPUT_CSV)
+    finally:
+        temp_csv.unlink(missing_ok=True)
     try:
         opening = latest_by_code(opening_df)
         if not df.empty and not opening.empty:

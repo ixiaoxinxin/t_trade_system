@@ -18,12 +18,14 @@ from sqlite_store import migrate_local_files_to_sqlite
 STATE_FILE = Path("output/scheduled_refresh_status.json")
 LOG_DIR = Path("logs")
 LOCK_FILE = LOG_DIR / "scheduled_refresh.lock"
-CHECK_INTERVAL_SECONDS = 60
+CHECK_INTERVAL_SECONDS = 2
 COMMAND_TIMEOUT_SECONDS = 60 * 45
 FAST_COMMAND_TIMEOUTS = {
     "intraday-ds-advice": 35,
     "intraday-ds-force": 35,
     "holding-period-advice": 45,
+    "opening-levels-live": 45,
+    "t-mode": 15,
 }
 
 SCHEDULED_JOBS = [
@@ -145,9 +147,9 @@ SCHEDULED_JOBS = [
         "commands": [
             "market",
             "holdings-refresh",
+            "holdings-signals",
             "opening-levels-live",
             "t-mode",
-            "holdings-signals",
             "sell",
             "lunch",
             "sector-rotation",
@@ -162,9 +164,9 @@ SCHEDULED_JOBS = [
         "commands": [
             "market",
             "holdings-refresh",
-            "opening-levels-live",
             "holdings-signals",
             "sell",
+            "opening-levels-live",
             "t-mode",
             "holding-period-advice",
             "intraday-ds-force",
@@ -180,9 +182,9 @@ SCHEDULED_JOBS = [
         "name": "收盘去留最终确认",
         "commands": [
             "holdings-refresh",
-            "opening-levels-live",
             "holdings-signals",
             "sell",
+            "opening-levels-live",
             "t-mode",
             "holding-period-advice",
             "intraday-ds-force",
@@ -305,7 +307,9 @@ def due_jobs(state: dict[str, Any], now: datetime | None = None) -> list[dict[st
     return sorted(jobs, key=lambda item: item["time"])
 
 
-def recover_interrupted_state(state: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
+def recover_interrupted_state(
+    state: dict[str, Any], now: datetime | None = None, *, lock_acquired: bool = False,
+) -> dict[str, Any]:
     if not state.get("running"):
         return state
 
@@ -315,7 +319,7 @@ def recover_interrupted_state(state: dict[str, Any], now: datetime | None = None
     except ValueError:
         started = current - timedelta(seconds=COMMAND_TIMEOUT_SECONDS + 1)
 
-    if current - started <= timedelta(seconds=COMMAND_TIMEOUT_SECONDS):
+    if not lock_acquired and current - started <= timedelta(seconds=COMMAND_TIMEOUT_SECONDS):
         return state
 
     recovered = state.copy()
@@ -337,7 +341,7 @@ def append_log(message: str) -> None:
         fh.write(message.rstrip() + "\n")
 
 
-def run_main_command(command: str, *, migrate: bool = True) -> dict[str, Any]:
+def run_main_command(command: str, *, migrate: bool = True, timeout: int | None = None) -> dict[str, Any]:
     started = now_text()
     append_log(f"[{started}] start {command}")
 
@@ -348,7 +352,7 @@ def run_main_command(command: str, *, migrate: bool = True) -> dict[str, Any]:
             text=True,
             encoding="utf-8",
             errors="ignore",
-            timeout=FAST_COMMAND_TIMEOUTS.get(command, COMMAND_TIMEOUT_SECONDS),
+            timeout=timeout or FAST_COMMAND_TIMEOUTS.get(command, COMMAND_TIMEOUT_SECONDS),
         )
         finished = now_text()
         success = result.returncode == 0
@@ -388,6 +392,19 @@ def run_main_command(command: str, *, migrate: bool = True) -> dict[str, Any]:
         }
 
 
+def refresh_price_pair() -> list[dict[str, Any]]:
+    levels = run_main_command("opening-levels-live", migrate=False)
+    if not levels["success"]:
+        return [levels]
+    return [levels, run_main_command("t-mode", migrate=False)]
+
+
+def record_price_refresh(state: dict[str, Any], minute: str, results: list[dict[str, Any]]) -> None:
+    state["last_live_minute"] = minute
+    if len(results) == 2 and all(item["success"] for item in results):
+        state["last_live_refresh_at"] = now_text()
+
+
 def run_job(job: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     key = job_key(job)
     started = now_text()
@@ -402,7 +419,24 @@ def run_job(job: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     write_state(state)
     append_log(f"[{started}] job start {key}")
 
-    command_results = [run_main_command(command) for command in job["commands"]]
+    command_results = []
+    recent_levels = None
+    for command in job["commands"]:
+        current = datetime.now()
+        minute = current.strftime("%Y-%m-%d %H:%M")
+        if (is_intraday_live_window(current) and recent_levels is None
+                and command not in {"opening-levels-live", "t-mode"}
+                and state.get("last_live_minute") != minute):
+            record_price_refresh(state, minute, refresh_price_pair())
+            write_state(state)
+        result = run_main_command(command)
+        command_results.append(result)
+        if command == "opening-levels-live":
+            recent_levels = result
+        elif command == "t-mode" and recent_levels is not None:
+            record_price_refresh(state, recent_levels["started_at"][:16], [recent_levels, result])
+            recent_levels = None
+            write_state(state)
     success = all(result["success"] for result in command_results)
     error_commands = [
         result["command"]
@@ -416,9 +450,6 @@ def run_job(job: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     state["last_job"] = job["name"]
     state["last_success"] = success
     state["last_error"] = "；".join(error_commands)
-    if success and "opening-levels-live" in job["commands"]:
-        state["last_live_minute"] = finished[:16]
-        state["last_live_refresh_at"] = finished
     state.setdefault("last_runs", {})[key] = today_text()
     state.setdefault("history", []).insert(0, {
         "job_key": key,
@@ -478,11 +509,11 @@ def run_intraday_minute_refresh(now: datetime | None = None) -> dict[str, Any] |
     from intraday_ds_advisor import key_window_trigger
 
     ds_command = "intraday-ds-force" if key_window_trigger(current) else "intraday-ds-advice"
-    results = [
-        run_main_command("opening-levels-live", migrate=False),
-        run_main_command("t-mode", migrate=False),
-        run_main_command(ds_command, migrate=False),
-    ]
+    results = refresh_price_pair()
+    record_price_refresh(state, minute_key, results)
+    write_state(state)
+    if len(results) == 2 and all(item["success"] for item in results):
+        results.append(run_main_command(ds_command, migrate=False, timeout=15))
     success = all(item["success"] for item in results)
     finished = now_text()
     state = read_state()
@@ -492,15 +523,13 @@ def run_intraday_minute_refresh(now: datetime | None = None) -> dict[str, Any] |
         "last_job": "分钟级做T与支撑压力刷新",
         "last_success": success,
         "last_error": "；".join(item["command"] for item in results if not item["success"]),
-        "last_live_minute": minute_key,
-        "last_live_refresh_at": finished,
     })
     write_state(state)
     append_log(f"[{finished}] live minute refresh success={success}")
     return {"success": success, "finished_at": finished, "results": results}
 
 
-def daemon_loop() -> None:
+def scheduler_loop(*, once: bool = False) -> None:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     with LOCK_FILE.open("w") as lock_fh:
         try:
@@ -509,11 +538,14 @@ def daemon_loop() -> None:
             append_log(f"[{now_text()}] another scheduler is already running")
             return
 
+        recover_interrupted_state(read_state(), lock_acquired=True)
+        if once:
+            print(json.dumps(run_due_jobs(), ensure_ascii=False, indent=2))
+            return
         append_log(f"[{now_text()}] scheduled refresh daemon started")
         while True:
-            due_results = run_due_jobs()
-            if not due_results:
-                run_intraday_minute_refresh()
+            run_due_jobs()
+            run_intraday_minute_refresh()
             time.sleep(CHECK_INTERVAL_SECONDS)
 
 
@@ -533,12 +565,11 @@ def main() -> int:
         return 0
 
     if args.once:
-        results = run_due_jobs()
-        print(json.dumps(results, ensure_ascii=False, indent=2))
+        scheduler_loop(once=True)
         return 0
 
     if args.daemon:
-        daemon_loop()
+        scheduler_loop()
         return 0
 
     print(json.dumps(read_state(), ensure_ascii=False, indent=2))

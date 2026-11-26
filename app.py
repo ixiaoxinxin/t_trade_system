@@ -2588,9 +2588,12 @@ def render_t_holding_cards(
         as_of = market_now.replace(tzinfo=None)
         paired = bool(levels and decision and value(decision, "区间计算时间") == value(levels, "刷新时间"))
         expiry = pd.to_datetime(value(levels, "区间到期时间", default=""), errors="coerce")
-        fresh = pd.notna(repair_asof) and repair_asof.date() == as_of.date() and (
+        quote_fresh = pd.notna(repair_asof) and repair_asof.date() == as_of.date() and (
             0 <= (as_of - repair_asof).total_seconds() <= 120
-        ) and pd.notna(expiry) and as_of < expiry
+        )
+        fresh = quote_fresh and pd.notna(expiry) and as_of < expiry
+        quote_label = "当前" if quote_fresh else "上次报价"
+        quote_time_text = repair_asof.strftime("%m-%d %H:%M:%S") if pd.notna(repair_asof) else "未返回时间"
         expiry_text = expiry.strftime("%H:%M:%S") if pd.notna(expiry) else "-"
         inside_session = ("09:30" <= market_now.strftime("%H:%M") < "11:30"
                           or "13:00" <= market_now.strftime("%H:%M") < "15:00")
@@ -2704,8 +2707,8 @@ def render_t_holding_cards(
             '<article class="holding-card">'
             '<h4>'
             f'<span class="holding-name">{safe_text(name)}</span>'
-            f'<small>{safe_text(code)} · 当前 {safe_text(current_price)}</small>'
-            f'<time class="holding-refresh">刷新 {safe_text(refresh_time_label)}</time>'
+            f'<small>{safe_text(code)} · {quote_label} {safe_text(current_price)}</small>'
+            f'<time class="holding-refresh">行情 {safe_text(quote_time_text)} · 计算 {safe_text(refresh_time_label)}</time>'
             '</h4>'
             f'<div class="holding-day-map"><b>早盘定性</b><strong>{safe_text(daily_bias)}</strong>'
             f'<span>当前走势：{safe_text(current_trend)} · {safe_text(zone_status)}</span>'
@@ -2820,7 +2823,7 @@ def is_intraday_live_window(now: datetime) -> bool:
     return (9 * 60 + 25 <= current <= 11 * 60 + 30) or (13 * 60 <= current <= 15 * 60)
 
 
-@st.fragment(run_every="60s")
+@st.fragment(run_every="15s")
 def render_t_mode_live_refresh() -> None:
     now = datetime.now()
 

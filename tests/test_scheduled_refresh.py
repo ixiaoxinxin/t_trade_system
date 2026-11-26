@@ -13,6 +13,7 @@ from scheduled_refresh import (
     default_state,
     due_jobs,
     job_key,
+    refresh_price_pair,
     recover_interrupted_state,
 )
 
@@ -104,6 +105,26 @@ class ScheduledRefreshTest(unittest.TestCase):
         self.assertTrue(recovered["running"])
         write_state.assert_not_called()
         append_log.assert_not_called()
+
+    @patch("scheduled_refresh.append_log")
+    @patch("scheduled_refresh.write_state")
+    def test_new_lock_owner_recovers_even_recent_interrupted_job(self, write_state, append_log):
+        state = default_state()
+        state.update({"running": True, "last_started_at": "2026-11-26 14:00:15"})
+        current = datetime(2026, 11, 26, 14, 1)
+
+        recovered = recover_interrupted_state(state, current, lock_acquired=True)
+
+        self.assertFalse(recovered["running"])
+        self.assertTrue(any(job["time"] == "14:00" for job in due_jobs(recovered, current)))
+        write_state.assert_called_once()
+
+    @patch("scheduled_refresh.run_main_command")
+    def test_price_pair_does_not_use_old_levels_if_refresh_fails(self, run):
+        run.return_value = {"command": "opening-levels-live", "success": False}
+
+        self.assertEqual(len(refresh_price_pair()), 1)
+        run.assert_called_once_with("opening-levels-live", migrate=False)
 
 
 if __name__ == "__main__":

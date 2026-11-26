@@ -1453,7 +1453,12 @@ def run_opening_levels(
 
     df = pd.DataFrame(rows)
     OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
+    temp_csv = OUTPUT_CSV.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        df.to_csv(temp_csv, index=False, encoding="utf-8-sig")
+        temp_csv.replace(OUTPUT_CSV)
+    finally:
+        temp_csv.unlink(missing_ok=True)
     if api_usage:
         pd.DataFrame(api_usage).to_csv(API_USAGE_CSV, index=False, encoding="utf-8-sig")
     write_report(df, api_usage)
