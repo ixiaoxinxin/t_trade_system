@@ -242,7 +242,10 @@ def decision_from_row(row: pd.Series, context: dict[str, str], history: dict[str
         reason += " 该股历史T胜率偏低，强度下调。"
 
     if not hard_exit and precise_status:
-        if precise_status.startswith("不做T"):
+        if precise_status.startswith("观察区间"):
+            mode, strength = "不做T", "弱"
+            trigger = reason = precise_status
+        elif precise_status.startswith("不做T"):
             mode, strength = "不做T", "强"
             trigger = precise_status
             reason = f"闭环概率{cycle_probability:.1f}%，预计净空间{net_space:.2f}%，当前不满足日内闭环条件。"

@@ -8,6 +8,38 @@ import pandas as pd
 from intraday_recovery import recovery_bars
 
 
+def observed_bands(low: float, high: float, price: float) -> dict:
+    if not 0 < low <= price <= high or round(high - low, 2) < 0.02:
+        return {}
+    width = max(0.01, round(min((high - low) * 0.15, price * 0.0012), 2))
+    return {
+        "support": low, "pressure": high,
+        "buy_low": low, "buy_high": round(min(price, low + width), 2),
+        "sell_low": round(max(price, high - width), 2), "sell_high": high,
+    }
+
+
+def recent_preview(minutes: pd.DataFrame, now: pd.Timestamp, price: float, edge: float = 0,
+                   side: int = 0, after: pd.Timestamp | None = None) -> dict:
+    if minutes.empty or not {"datetime", "low", "high", "close"} <= set(minutes):
+        return {}
+    start = now.normalize() + (pd.Timedelta(hours=13, minutes=1) if now.hour >= 13 else pd.Timedelta(hours=9, minutes=31))
+    if after is not None:
+        start = max(start, after + pd.Timedelta(minutes=1))
+    end = now.floor("min")
+    start = max(start, end - pd.Timedelta(minutes=9))
+    window = minutes.loc[minutes["datetime"].between(start, end)].drop_duplicates("datetime", keep="last")
+    window = window.set_index("datetime").reindex(pd.date_range(start, end, freq="min"))
+    valid = window[["low", "high", "close"]].notna().all(axis=1)
+    if side:
+        valid &= (window["close"] - edge).mul(side).gt(0)
+    tail = window.loc[valid.iloc[::-1].cummin().iloc[::-1]]
+    if len(tail) < 3:
+        return {}
+    bands = observed_bands(round(float(tail.low.min()), 2), round(float(tail.high.max()), 2), price)
+    return {**bands, "time": tail.index[-1].strftime("%Y-%m-%d %H:%M")} if bands else {}
+
+
 def current_structure(minutes: pd.DataFrame, as_of: datetime, price: float) -> dict:
     bars = recovery_bars(minutes, as_of)
     now = pd.Timestamp(as_of.replace(tzinfo=None))
@@ -18,6 +50,10 @@ def current_structure(minutes: pd.DataFrame, as_of: datetime, price: float) -> d
     if local_basis:
         bars = recovery_bars(minutes, as_of, latest_segment=True)
     if len(bars) < 3 or now - bars.index[-1] >= pd.Timedelta(minutes=6) or price <= 0:
+        preview = recent_preview(minutes, now, price)
+        if preview:
+            return {"state": "分时观察", "reason": "按近期连续1分钟线给出参考区间，方向待确认",
+                    "preview": True, **preview}
         return {"state": "等待完整分时", "time": "", "reason": "最近连续完整5分钟线不足三根，暂不生成区间"}
 
     previous, last = bars.iloc[-2], bars.iloc[-1]
@@ -45,14 +81,18 @@ def current_structure(minutes: pd.DataFrame, as_of: datetime, price: float) -> d
     low, high = round(float(observed.low.min()), 2), round(float(observed.high.max()), 2)
     if not low <= price <= high:
         side = "向上突破" if price > high else "向下跌破"
+        preview = recent_preview(minutes, now, price, high if price > high else low,
+                                 1 if price > high else -1, bars.index[-1])
+        if preview:
+            return {"state": "分时观察", "reason": f"{side}后形成新观察区，旧区间不再使用",
+                    "preview": True, **preview}
         return {"state": "过渡待确认", "time": stamp, "reason": f"现价{side}分时区间，旧区间已撤销"}
-    if state == "过渡待确认":
-        return {"state": state, "time": stamp, "reason": reason}
-    if round(high - low, 2) < 0.02:
+    bands = observed_bands(low, high, price)
+    if not bands:
         return {"state": state, "time": stamp, "reason": "分时区间太窄，暂不列买卖价"}
-    width = max(0.01, round(min((high - low) * 0.15, price * 0.0012), 2))
+    if state == "过渡待确认":
+        return {"state": "分时观察", "time": stamp, "reason": f"{reason}，区间仅作参考",
+                "preview": True, **bands}
     return {
-        "state": state, "time": stamp, "reason": reason, "support": low, "pressure": high,
-        "buy_low": low, "buy_high": round(min(price, low + width), 2),
-        "sell_low": round(max(price, high - width), 2), "sell_high": high,
+        "state": state, "time": stamp, "reason": reason, **bands,
     }

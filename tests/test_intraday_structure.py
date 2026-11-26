@@ -43,7 +43,7 @@ class IntradayStructureTest(unittest.TestCase):
         afternoon = minute_frame("2026-11-26 13:01", [p for p in [10.12, 10.0, 9.9] for _ in range(5)])
         minutes = pd.concat([morning, afternoon], ignore_index=True)
         early = current_structure(minutes, pd.Timestamp("2026-11-26 13:10"), 10.0)
-        self.assertEqual(early["state"], "等待完整分时")
+        self.assertTrue(early["preview"])
         levels, meta = calculate_precise_intraday_plan(
             minutes, "2026-11-26", 9.9, {}, {}, {}, {}, {"median_cost_pct": 0.21},
             {"daily_bias": "偏强"}, market_as_of=pd.Timestamp("2026-11-26 13:15"),
@@ -66,6 +66,16 @@ class IntradayStructureTest(unittest.TestCase):
         self.assertGreater(result["pressure"], 9.90)
 
     def test_gap_in_latest_segment_does_not_generate_range(self):
-        afternoon = minute_frame("2026-11-26 13:01", [10.0] * 20).drop(index=12)
+        afternoon = minute_frame("2026-11-26 13:01", [10.0] * 20).drop(index=17)
         result = current_structure(afternoon, pd.Timestamp("2026-11-26 13:20"), 10)
         self.assertEqual(result["state"], "等待完整分时")
+
+    def test_opening_bands_are_visible_but_not_executable_with_three_minutes(self):
+        minutes = minute_frame("2026-11-26 09:31", [10.0, 10.06, 10.03])
+        levels, meta = calculate_precise_intraday_plan(
+            minutes, "2026-11-26", 10.03, {}, {}, {}, {}, {"median_cost_pct": 0.21},
+            market_as_of=pd.Timestamp("2026-11-26 09:33"),
+        )
+        self.assertEqual(meta["区间类型"], "观察区间")
+        self.assertEqual(meta["执行状态"], "观察区间：方向未确认，不放行")
+        self.assertLess(levels["buy_high"], levels["sell_low"])

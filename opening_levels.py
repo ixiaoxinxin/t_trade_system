@@ -906,6 +906,8 @@ def calculate_precise_intraday_plan(
         execution = f"不做T：{structure['reason']}" if "support" not in structure else "不做T：分时区间太窄"
     elif not usable_zone:
         execution = "不做T：近期分时尚未形成有效区间"
+    elif structure.get("preview"):
+        execution = "观察区间：方向未确认，不放行"
     elif not enough_space:
         execution = "不做T：可达空间不足以覆盖成本和目标收益"
     elif probability < 0.55:
@@ -939,6 +941,7 @@ def calculate_precise_intraday_plan(
         "有效至": (latest + timedelta(minutes=2)).strftime("%H:%M"),
         "区间到期时间": (latest + timedelta(minutes=2)).strftime("%Y-%m-%d %H:%M:%S"),
         "当前走势": phase or "",
+        "区间类型": "观察区间" if structure.get("preview") else "",
         "走势确认时间": structure.get("time", ""),
         "分时结构说明": structure.get("reason", ""),
         "有效分钟": 2,

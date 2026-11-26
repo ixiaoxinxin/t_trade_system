@@ -2613,6 +2613,7 @@ def render_t_holding_cards(
         structure_reason = value(levels, "分时结构说明", default="")
         revoked = "旧区间已撤销" in structure_reason
         zone_available = not revoked and buy_range != "-" and sell_range != "-"
+        preview_zone = value(levels, "区间类型") == "观察区间"
         executable = executable and zone_available
         if pd.notna(structure_stamp) and (
             0 <= (as_of - structure_stamp).total_seconds() < 360
@@ -2644,6 +2645,7 @@ def render_t_holding_cards(
         pressure = pressure if safe_float(pressure) > 0 and not revoked else "新压力待确认"
         zone_status = ("旧区间已失效" if revoked else "区间待确认" if not zone_available
                        else "收盘区间，仅作参考" if price_source == "收盘价"
+                       else f"观察区间 · 更新有效至 {expiry_text}" if preview_zone and fresh
                        else f"区间有效至 {expiry_text}" if fresh else "区间已过期，仅作参考")
         count_text = value(levels, "闭环样本数", default="")
         confidence_label = "闭环概率"
@@ -2665,7 +2667,7 @@ def render_t_holding_cards(
             now_action = f"{mode}，到区间再确认"
         buy_action = (f"到 {buy_range} 看止跌" if executable else f"仅观察：{buy_range}") if zone_available else "新买区待确认"
         sell_action = (f"到 {sell_range} 看滞涨" if executable else f"仅观察：{sell_range}") if zone_available else "新卖区待确认"
-        zone_label = "计划" if executable else "参考"
+        zone_label = "计划" if executable else "观察" if preview_zone else "参考"
 
         close_time = pd.to_datetime(value(holding_period, "生成时间", default=""), errors="coerce")
         close_is_today = pd.notna(close_time) and close_time.date() == datetime.now().date()
