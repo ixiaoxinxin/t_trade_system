@@ -2588,11 +2588,16 @@ def render_t_holding_cards(
         as_of = market_now.replace(tzinfo=None)
         paired = bool(levels and decision and value(decision, "区间计算时间") == value(levels, "刷新时间"))
         expiry = pd.to_datetime(value(levels, "区间到期时间", default=""), errors="coerce")
-        quote_fresh = pd.notna(repair_asof) and repair_asof.date() == as_of.date() and (
+        price_source = value(levels, "价格来源", default="实时行情")
+        quote_fresh = price_source == "实时行情" and pd.notna(repair_asof) and repair_asof.date() == as_of.date() and (
             0 <= (as_of - repair_asof).total_seconds() <= 120
         )
         fresh = quote_fresh and pd.notna(expiry) and as_of < expiry
         quote_label = "当前" if quote_fresh else "上次报价"
+        if price_source in {"分钟价参考", "收盘价"}:
+            quote_label = price_source
+        elif price_source == "行情未返回" or safe_float(current_price) <= 0:
+            quote_label, current_price = "行情未返回", "-"
         quote_time_text = repair_asof.strftime("%m-%d %H:%M:%S") if pd.notna(repair_asof) else "未返回时间"
         expiry_text = expiry.strftime("%H:%M:%S") if pd.notna(expiry) else "-"
         inside_session = ("09:30" <= market_now.strftime("%H:%M") < "11:30"
@@ -2609,7 +2614,10 @@ def render_t_holding_cards(
         revoked = "旧区间已撤销" in structure_reason
         zone_available = not revoked and buy_range != "-" and sell_range != "-"
         executable = executable and zone_available
-        if pd.notna(structure_stamp) and 0 <= (as_of - structure_stamp).total_seconds() < 360:
+        if pd.notna(structure_stamp) and (
+            0 <= (as_of - structure_stamp).total_seconds() < 360
+            or price_source == "收盘价" and structure_stamp.date() == as_of.date()
+        ):
             current_trend = f"{current_trend} · {structure_stamp:%H:%M}"
         elif current_trend != "等待完整分时":
             current_trend, structure_reason = "等待最新5分钟线", ""
@@ -2635,6 +2643,7 @@ def render_t_holding_cards(
         support = support if safe_float(support) > 0 and not revoked else "新支撑待确认"
         pressure = pressure if safe_float(pressure) > 0 and not revoked else "新压力待确认"
         zone_status = ("旧区间已失效" if revoked else "区间待确认" if not zone_available
+                       else "收盘区间，仅作参考" if price_source == "收盘价"
                        else f"区间有效至 {expiry_text}" if fresh else "区间已过期，仅作参考")
         count_text = value(levels, "闭环样本数", default="")
         confidence_label = "闭环概率"
@@ -2645,7 +2654,7 @@ def render_t_holding_cards(
         if not inside_session:
             now_action = "非交易时段，区间仅作参考"
         elif not fresh:
-            now_action = "行情或区间已过期，等待刷新"
+            now_action = f"等待实时行情：{price_source}" if price_source != "实时行情" else "行情或区间已过期，等待刷新"
         elif not paired:
             now_action = "正在同步当次区间与判断"
         elif risk_signal in {"止损", "清仓"}:
@@ -2937,7 +2946,22 @@ def render_t_mode_panel() -> None:
             if opening_ok and t_mode_ok:
                 ds_ok, _, ds_error = run_command(["main.py", "intraday-ds-manual"])
         if opening_ok and t_mode_ok and ds_ok:
-            st.success("手动刷新完成，DS指导意见和卡片数据均已更新。")
+            with st.spinner("正在核对逐股报价..."):
+                try:
+                    snapshot = pd.read_csv(OPENING_LEVELS_FILE, dtype={"股票代码": str})
+                except (OSError, pd.errors.ParserError, pd.errors.EmptyDataError):
+                    snapshot = pd.DataFrame()
+            if not is_intraday_live_window(datetime.now(ZoneInfo("Asia/Shanghai"))):
+                st.info("计算和 DS 复核已完成；当前非交易时段，报价不会持续变化。")
+            elif "价格来源" not in snapshot.columns:
+                st.warning("计算已完成，但未能读取逐股报价状态。")
+            else:
+                live_codes = set(snapshot.loc[snapshot["价格来源"].eq("实时行情"), "股票代码"])
+                missing = [name for code, name in fixed_holding_name_map().items() if code not in live_codes]
+                if missing:
+                    st.warning(f"计算和 DS 复核已完成；以下标的未拿到实时行情：{'、'.join(missing)}。")
+                else:
+                    st.success("计算和 DS 复核已完成，所有固定持仓均收到实时报价。")
         else:
             error = opening_error or t_mode_error or ds_error or "刷新失败"
             st.warning(f"手动刷新失败：{error[-180:]}")

@@ -14,8 +14,11 @@ def current_structure(minutes: pd.DataFrame, as_of: datetime, price: float) -> d
     afternoon = now.strftime("%H:%M") >= "13:00"
     if not bars.empty:
         bars = bars.loc[(bars.index.hour >= 13) if afternoon else (bars.index.hour < 12)]
+    local_basis = len(bars) < 3 or now - bars.index[-1] >= pd.Timedelta(minutes=6)
+    if local_basis:
+        bars = recovery_bars(minutes, as_of, latest_segment=True)
     if len(bars) < 3 or now - bars.index[-1] >= pd.Timedelta(minutes=6) or price <= 0:
-        return {"state": "等待完整分时", "time": "", "reason": "本时段至少需要三根完整5分钟线"}
+        return {"state": "等待完整分时", "time": "", "reason": "最近连续完整5分钟线不足三根，暂不生成区间"}
 
     previous, last = bars.iloc[-2], bars.iloc[-1]
     two = bars.iloc[-2:]
@@ -33,6 +36,8 @@ def current_structure(minutes: pd.DataFrame, as_of: datetime, price: float) -> d
         state, reason = "震荡", "价格围绕均价波动"
     else:
         state, reason = "过渡待确认", "分时方向尚未确认"
+    if local_basis:
+        reason += "；全天分钟有缺口，使用近期连续分时"
     stamp = bars.index[-1].strftime("%Y-%m-%d %H:%M")
 
     # An intrabar break invalidates the zone immediately, but cannot confirm a new trend.

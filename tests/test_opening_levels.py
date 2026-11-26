@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import unittest
+from datetime import datetime
 
 import pandas as pd
 
 from commodity_guidance import apply_commodity_guidance, linked_symbols
 from opening_levels import (
+    select_intraday_price,
     action_text,
     build_intraday_levels,
     build_levels,
@@ -18,6 +20,26 @@ from opening_levels import (
     resolve_stock,
     today_minute_stats,
 )
+
+
+class IntradayPriceSourceTest(unittest.TestCase):
+    def test_uses_current_minute_when_quote_is_stale(self):
+        now = datetime(2026, 11, 26, 14, 58, 5)
+        quote = {"最新价": 5.52, "行情日期": "2026-11-26", "行情时间": "14:52:00"}
+        minute = pd.DataFrame({"datetime": pd.to_datetime(["2026-11-26 14:58", "2026-11-26 14:59"]),
+                               "close": [5.58, 5.59]})
+        self.assertEqual(select_intraday_price(quote, minute, now), (5.58, "2026-11-26 14:58:00", "分钟价参考"))
+
+    def test_zero_raw_quote_is_not_promoted_to_live_previous_close(self):
+        now = datetime(2026, 11, 26, 14, 58, 5)
+        quote = {"最新价": 5.52, "行情日期": "2026-11-26", "行情时间": "14:58:00", "实时报价有效": False}
+        self.assertEqual(select_intraday_price(quote, pd.DataFrame(), now), (0.0, "", "行情未返回"))
+
+    def test_after_close_uses_last_minute_not_refreshed_quote_timestamp(self):
+        quote = {"最新价": 5.59, "行情日期": "2026-11-26", "行情时间": "15:12:00"}
+        minute = pd.DataFrame({"datetime": pd.to_datetime(["2026-11-26 15:00"]), "close": [5.59]})
+        result = select_intraday_price(quote, minute, datetime(2026, 11, 26, 15, 12, 5))
+        self.assertEqual(result, (5.59, "2026-11-26 15:00:00", "收盘价"))
 
 
 class OpeningLevelsTest(unittest.TestCase):

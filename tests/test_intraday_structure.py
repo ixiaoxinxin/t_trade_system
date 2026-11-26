@@ -56,3 +56,16 @@ class IntradayStructureTest(unittest.TestCase):
     def test_missing_minutes_do_not_create_a_structure(self):
         self.assertEqual(current_structure(pd.DataFrame(), pd.Timestamp("2026-11-26 13:15"), 10)["state"],
                          "等待完整分时")
+
+    def test_missing_morning_minute_does_not_block_complete_afternoon(self):
+        morning = minute_frame("2026-11-26 09:31", [10.2] * 120).drop(index=103)
+        afternoon = minute_frame("2026-11-26 13:01", [p for p in [10.12, 10.0, 9.9] for _ in range(5)])
+        result = current_structure(pd.concat([morning, afternoon]), pd.Timestamp("2026-11-26 13:15"), 9.90)
+        self.assertEqual(result["state"], "偏弱")
+        self.assertIn("使用近期连续分时", result["reason"])
+        self.assertGreater(result["pressure"], 9.90)
+
+    def test_gap_in_latest_segment_does_not_generate_range(self):
+        afternoon = minute_frame("2026-11-26 13:01", [10.0] * 20).drop(index=12)
+        result = current_structure(afternoon, pd.Timestamp("2026-11-26 13:20"), 10)
+        self.assertEqual(result["state"], "等待完整分时")

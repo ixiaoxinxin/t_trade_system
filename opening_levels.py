@@ -1202,6 +1202,26 @@ def resolve_stock(stock_text: str) -> tuple[str, str]:
     return "", text
 
 
+def select_intraday_price(quote: dict, minutes: pd.DataFrame, now: datetime) -> tuple[float, str, str]:
+    quote_time = pd.to_datetime(f"{quote.get('行情日期', '')} {quote.get('行情时间', '')}", errors="coerce")
+    quote_price = safe_float(quote.get("最新价", 0))
+    has_quote = quote.get("实时报价有效", True) and quote_price > 0 and pd.notna(quote_time) and quote_time <= now
+    close_time = pd.Timestamp(f"{now.date()} 15:00")
+    if has_quote and now < close_time and now - quote_time <= timedelta(minutes=2):
+        return quote_price, quote_time.strftime("%Y-%m-%d %H:%M:%S"), "实时行情"
+    if not minutes.empty and {"datetime", "close"} <= set(minutes):
+        visible = minutes[minutes["datetime"].between(pd.Timestamp(now.date()), min(pd.Timestamp(now), close_time))]
+        visible = visible[visible["close"].gt(0)].sort_values("datetime")
+        if now >= close_time and not visible.empty and visible.iloc[-1]["datetime"] == close_time:
+            return float(visible.iloc[-1]["close"]), close_time.strftime("%Y-%m-%d %H:%M:%S"), "收盘价"
+        if not visible.empty and (not has_quote or visible.iloc[-1]["datetime"] > quote_time):
+            latest = visible.iloc[-1]
+            return float(latest["close"]), latest["datetime"].strftime("%Y-%m-%d %H:%M:%S"), "分钟价参考"
+    if has_quote:
+        return quote_price, quote_time.strftime("%Y-%m-%d %H:%M:%S"), "上次报价"
+    return 0.0, "", "行情未返回"
+
+
 def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[str, Any]]:
     targets = []
     if stock_code or stock_name:
@@ -1222,9 +1242,11 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             continue
 
         quote = get_stock_realtime_quote(code)
-        quote_date = str(quote.get("行情日期", "")).strip()
         daily_df = standardize_daily(get_stock_daily(code))
         minute_df = standardize_minute(get_stock_minute(code, period="1"))
+        china_now = datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
+        current_price, price_time, price_source = select_intraday_price(quote, minute_df, china_now)
+        quote_date = price_time[:10] or china_now.date().isoformat()
         prev = latest_completed_daily(daily_df, quote_date)
         if prev is None:
             rows.append({"股票代码": code, "股票名称": name, "状态": "日线不足"})
@@ -1236,7 +1258,6 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
         prev_high = safe_float(prev.get("high", 0))
         prev_low = safe_float(prev.get("low", 0))
         auction_price = safe_float(quote.get("今开", 0)) or first_minute_open(minute_df)
-        current_price = safe_float(quote.get("最新价", 0)) or auction_price
         atr = calculate_atr(daily_df)
         minute_stats = today_minute_stats(minute_df, quote_date)
         volume_indicators = calculate_volume_indicators(minute_df, daily_df, quote_date)
@@ -1294,7 +1315,6 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
         commodity_symbols = linked_symbols(code, name, sector_name)
         levels, commodity_meta = apply_commodity_guidance(levels, commodity_guidance, commodity_symbols)
         levels, personal_meta = apply_personal_calibration(levels, personal_profile)
-        china_now = datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
         levels, precise_meta = calculate_precise_intraday_plan(
             minute_df,
             quote_date,
@@ -1305,7 +1325,7 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             multi_timeframe,
             trade,
             daily_map,
-            market_as_of=china_now,
+            market_as_of=pd.Timestamp(price_time) if price_source == "收盘价" else china_now,
         )
         multi_timeframe["levels"] = levels
         if commodity_symbols:
@@ -1314,11 +1334,13 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             level_basis = "本时段5分钟结构 + 最新价位置 + 闭环可达率"
         else:
             level_basis = f"{level_basis} + 成交密集区/VWAP/闭环可达率"
-        quote_stamp = pd.to_datetime(f"{quote_date} {quote.get('行情时间', '')}", errors="coerce")
+        if price_source != "实时行情":
+            precise_meta["执行状态"] = "已收盘，区间仅作参考" if price_source == "收盘价" else f"等待实时行情：{price_source}"
+        quote_stamp = pd.to_datetime(price_time, errors="coerce")
         repair = {}
         recovery = {}
         if pd.notna(quote_stamp) and quote_stamp.date() == china_now.date():
-            fresh_price = safe_float(quote.get("最新价", 0))
+            fresh_price = current_price if price_source == "实时行情" else 0
             if not timedelta(0) <= china_now - quote_stamp <= timedelta(minutes=2):
                 fresh_price = 0
             if fresh_price > 0:
@@ -1339,7 +1361,7 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             "刷新时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "股票代码": code,
             "股票名称": name,
-            "状态": "成功" if current_price > 0 else "当日行情不足",
+            "状态": "成功" if price_source == "实时行情" else price_source,
             "操作": precise_meta.get("执行状态", action_text(current_price, levels)),
             "支撑位": levels["support"],
             "压力位": levels["pressure"],
@@ -1350,7 +1372,8 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             "昨低": round(prev_low, 3),
             "集合竞价价": round(auction_price, 2) if auction_price else "",
             "当前价": round(current_price, 2) if current_price else "",
-            "实时行情时间": " ".join(part for part in [quote_date, str(quote.get("行情时间", "")).strip()] if part),
+            "实时行情时间": price_time,
+            "价格来源": price_source,
             "区间口径": level_basis,
             "所属板块": sector_name,
             **commodity_meta,
@@ -1464,6 +1487,9 @@ def run_opening_levels(
     write_report(df, api_usage)
     print(f"开盘支撑压力已生成：{OUTPUT_CSV}")
     print(df.to_string(index=False))
+    for row in rows:
+        print(f"行情检查 {row.get('股票名称', '')}：{row.get('价格来源', row.get('状态', ''))} "
+              f"{row.get('实时行情时间', '')}；{row.get('分时结构说明', row.get('执行状态', ''))}")
     if send_push:
         send_pushplus_message("A股隔日T开盘区间", build_mobile_opening_levels_html(df))
     return df

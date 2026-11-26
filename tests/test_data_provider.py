@@ -1,6 +1,9 @@
 import unittest
+from datetime import datetime
 
-from data_provider import parse_sina_realtime_quote_text
+import pandas as pd
+
+from data_provider import minute_cache_complete, parse_sina_realtime_quote_text
 
 
 class DataProviderRealtimeQuoteTest(unittest.TestCase):
@@ -23,6 +26,13 @@ class DataProviderRealtimeQuoteTest(unittest.TestCase):
         self.assertAlmostEqual(quote["涨跌幅"], 0.9222, places=4)
         self.assertEqual(quote["行情日期"], "2026-07-21")
         self.assertEqual(quote["行情时间"], "10:43:42")
+
+    def test_preclose_or_incomplete_cache_is_not_reused(self):
+        complete = pd.DataFrame({"datetime": ["2026-11-26 15:00:00"]})
+        incomplete = pd.DataFrame({"datetime": ["2026-11-26 14:57:00"]})
+        self.assertFalse(minute_cache_complete(complete, datetime(2026, 11, 26, 14, 58)))
+        self.assertFalse(minute_cache_complete(incomplete, datetime(2026, 11, 26, 15, 2)))
+        self.assertTrue(minute_cache_complete(complete, datetime(2026, 11, 26, 15, 2)))
 
 
 if __name__ == "__main__":

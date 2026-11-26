@@ -21,6 +21,7 @@ v2.0-data-source 数据源重构
 
 from pathlib import Path
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from io import StringIO
 import json
 import re
@@ -179,16 +180,11 @@ def is_file_today(file_path: Path) -> bool:
     return file_date == datetime.now().date()
 
 
-def after_1455() -> bool:
-    """
-    判断当前是否已经到 14:55 后
-
-    分钟缓存只在 14:55 后允许复用。
-    """
-
-    now = datetime.now()
-
-    return now.hour > 14 or (now.hour == 14 and now.minute >= 55)
+def minute_cache_complete(df: pd.DataFrame, now: datetime) -> bool:
+    if (now.hour, now.minute) < (15, 1) or "datetime" not in df:
+        return False
+    close = pd.Timestamp(f"{now.date()} 15:00")
+    return pd.to_datetime(df["datetime"], errors="coerce").eq(close).any()
 
 
 # =========================================================
@@ -389,6 +385,7 @@ def parse_sina_realtime_quote_text(text: str, code: str) -> dict:
     trade_time = parts[31] if len(parts) > 31 else ""
     previous_close = safe_float(parts[2])
     current_price = safe_float(parts[3])
+    quote_has_price = current_price > 0
 
     if current_price <= 0:
         current_price = previous_close
@@ -403,6 +400,7 @@ def parse_sina_realtime_quote_text(text: str, code: str) -> dict:
         "今开": safe_float(parts[1]),
         "昨收": previous_close,
         "最新价": current_price,
+        "实时报价有效": quote_has_price,
         "最高": safe_float(parts[4]),
         "最低": safe_float(parts[5]),
         "买一": safe_float(parts[6]),
@@ -707,24 +705,24 @@ def read_minute_cache(symbol: str, period: str) -> pd.DataFrame:
     读取分钟缓存
 
     规则：
-    - 14:55 后允许使用当天缓存
-    - 盘中不使用旧分钟缓存
+    - 15:01 后只复用已包含当日收盘分钟的缓存
     """
 
     cache_file = get_minute_cache_file(symbol, period)
 
-    if not after_1455():
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    if (now.hour, now.minute) < (15, 1):
         DATA_STATS["缓存未命中次数"] += 1
         return pd.DataFrame()
 
-    if not is_file_today(cache_file):
+    if not cache_file.exists():
         DATA_STATS["缓存未命中次数"] += 1
         return pd.DataFrame()
 
     try:
         df = pd.read_csv(cache_file)
 
-        if df.empty:
+        if not minute_cache_complete(df, now):
             DATA_STATS["缓存未命中次数"] += 1
             return pd.DataFrame()
 
@@ -741,13 +739,13 @@ def write_minute_cache(symbol: str, period: str, df: pd.DataFrame):
     """
     写入分钟缓存
 
-    只有 14:55 后才写入缓存。
+    只有确认包含当日收盘分钟才写入缓存。
     """
 
     if df is None or df.empty:
         return
 
-    if not after_1455():
+    if not minute_cache_complete(df, datetime.now(ZoneInfo("Asia/Shanghai"))):
         return
 
     cache_file = get_minute_cache_file(symbol, period)

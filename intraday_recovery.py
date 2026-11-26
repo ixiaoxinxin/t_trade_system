@@ -14,7 +14,7 @@ NET_TARGET = 0.20
 SLIPPAGE = 0.10
 
 
-def recovery_bars(minutes: pd.DataFrame, as_of: datetime) -> pd.DataFrame:
+def recovery_bars(minutes: pd.DataFrame, as_of: datetime, *, latest_segment: bool = False) -> pd.DataFrame:
     if minutes.empty or not {"datetime", "open", "high", "low", "close", "volume"} <= set(minutes):
         return pd.DataFrame()
     end = pd.Timestamp(as_of.replace(tzinfo=None)).floor("min")
@@ -22,20 +22,28 @@ def recovery_bars(minutes: pd.DataFrame, as_of: datetime) -> pd.DataFrame:
     m = m.drop_duplicates("datetime", keep="last").sort_values("datetime").set_index("datetime")
     clock = m.index.strftime("%H:%M")
     m = m.loc[((clock >= "09:31") & (clock <= "11:30")) | ((clock >= "13:01") & (clock <= "15:00"))]
-    if m.empty or m.index[0].strftime("%H:%M") != "09:31":
+    if m.empty or (not latest_segment and m.index[0].strftime("%H:%M") != "09:31"):
         return pd.DataFrame()
     amount = m.get("amount", m["close"] * m["volume"])
+    m = m.assign(amount=amount)
     m["vwap"] = amount.cumsum() / m["volume"].cumsum().where(lambda v: v.gt(0))
     bars = m.resample("5min", label="right", closed="right").agg(
         high=("high", "max"), low=("low", "min"), close=("close", "last"),
-        vwap=("vwap", "last"), count=("close", "count"),
+        vwap=("vwap", "last"), count=("close", "count"), amount=("amount", "sum"), volume=("volume", "sum"),
     )
     bars = bars.loc[(bars.index <= end) & bars["count"].eq(5)].dropna()
     # Missing bars must not be bridged or treated as a valid session VWAP.
     expected = pd.date_range(end.normalize() + pd.Timedelta(hours=9, minutes=35), end, freq="5min")
     times = expected.strftime("%H:%M")
     expected = expected[(times <= "11:30") | ((times >= "13:05") & (times <= "15:00"))]
+    if latest_segment:
+        expected = expected[expected.hour >= 13] if end.hour >= 13 else expected[expected.hour < 12]
     aligned = bars.reindex(expected)
+    if latest_segment:
+        # Rebase VWAP on the contiguous tail; do not invent volume across gaps.
+        tail = aligned.loc[aligned["count"].notna().iloc[::-1].cummin().iloc[::-1]].copy()
+        tail["vwap"] = tail["amount"].cumsum() / tail["volume"].cumsum().replace(0, float("nan"))
+        return tail.dropna(subset=["vwap"])
     return aligned.loc[aligned["count"].notna().cummin()]
 
 
