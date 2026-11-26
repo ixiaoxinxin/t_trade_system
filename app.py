@@ -2603,22 +2603,36 @@ def render_t_holding_cards(
         current_trend = value(levels, "当前走势", default="等待确认")
         structure_stamp = pd.to_datetime(value(levels, "走势确认时间", default=""), errors="coerce")
         structure_reason = value(levels, "分时结构说明", default="")
+        revoked = "旧区间已撤销" in structure_reason
+        zone_available = not revoked and buy_range != "-" and sell_range != "-"
+        executable = executable and zone_available
         if pd.notna(structure_stamp) and 0 <= (as_of - structure_stamp).total_seconds() < 360:
             current_trend = f"{current_trend} · {structure_stamp:%H:%M}"
         elif current_trend != "等待完整分时":
             current_trend, structure_reason = "等待最新5分钟线", ""
         market_stamp = value(levels, "盘面截至", default="")
         read_time = pd.to_datetime(market_stamp, errors="coerce")
+        observation_pressure = ""
         if pd.isna(read_time) or not 0 <= (as_of - read_time).total_seconds() < 360:
             market_read = "等待最新分时"
             space_read = "暂无可用估算"
         else:
             pressure_read = value(levels, "盘面最近压力", default="")
+            if revoked and safe_float(pressure_read) > safe_float(current_price) > 0:
+                observation_pressure = pressure_read
             space = value(levels, "盘面剩余净空间", default="")
             space_read = "上方暂无可验证压力，不估算" if not space else (
                 f"至 {pressure_read} 估算净空间 {space}%"
                 if safe_float(space) >= 0.20 else f"至 {pressure_read} 净空间仅 {space}%，不足"
             )
+        if revoked:
+            space_read = f"上方观察压力 {observation_pressure}，并非卖点" if observation_pressure else "新结构待确认，不估算可执行空间"
+        elif not zone_available and space_read.startswith("至 "):
+            space_read = f"仅作观察：{space_read}"
+        support = support if safe_float(support) > 0 and not revoked else "新支撑待确认"
+        pressure = pressure if safe_float(pressure) > 0 and not revoked else "新压力待确认"
+        zone_status = ("旧区间已失效" if revoked else "区间待确认" if not zone_available
+                       else f"区间有效至 {expiry_text}" if fresh else "区间已过期，仅作参考")
         count_text = value(levels, "闭环样本数", default="")
         confidence_label = "闭环概率"
         confidence_text = f"{cycle_probability}%"
@@ -2637,8 +2651,8 @@ def render_t_holding_cards(
             now_action = execution_state if execution_state != "等待刷新" else trigger
         else:
             now_action = f"{mode}，到区间再确认"
-        buy_action = f"到 {buy_range} 看止跌" if executable else f"仅观察：{buy_range}"
-        sell_action = f"到 {sell_range} 看滞涨" if executable else f"仅观察：{sell_range}"
+        buy_action = (f"到 {buy_range} 看止跌" if executable else f"仅观察：{buy_range}") if zone_available else "新买区待确认"
+        sell_action = (f"到 {sell_range} 看滞涨" if executable else f"仅观察：{sell_range}") if zone_available else "新卖区待确认"
         zone_label = "计划" if executable else "参考"
 
         close_time = pd.to_datetime(value(holding_period, "生成时间", default=""), errors="coerce")
@@ -2694,7 +2708,7 @@ def render_t_holding_cards(
             f'<time class="holding-refresh">刷新 {safe_text(refresh_time_label)}</time>'
             '</h4>'
             f'<div class="holding-day-map"><b>早盘定性</b><strong>{safe_text(daily_bias)}</strong>'
-            f'<span>当前走势：{safe_text(current_trend)} · 区间有效至 {safe_text(expiry_text if buy_range != "-" and sell_range != "-" else "-")}</span>'
+            f'<span>当前走势：{safe_text(current_trend)} · {safe_text(zone_status)}</span>'
             f'<span>{safe_text(structure_reason)}</span></div>'
             f'{repair_html}'
             f'<div class="holding-now"><b>执行</b><strong>{safe_text(now_action)}</strong>'
@@ -2702,8 +2716,8 @@ def render_t_holding_cards(
             f'<p><em>风控</em>{safe_text(risk_signal)} · {safe_text(risk_time)} {safe_text(risk_reason)}</p>'
             f'<p><em>买</em>{safe_text(buy_action)}</p><p><em>卖</em>{safe_text(sell_action)}</p></div>'
             '<div class="holding-keydata">'
-            f'<span><b>{zone_label}买区</b><strong>{safe_text(buy_range)}</strong></span>'
-            f'<span><b>{zone_label}卖区</b><strong>{safe_text(sell_range)}</strong></span>'
+            f'<span><b>{zone_label}买区</b><strong>{safe_text(buy_range if zone_available else "待确认")}</strong></span>'
+            f'<span><b>{zone_label}卖区</b><strong>{safe_text(sell_range if zone_available else "待确认")}</strong></span>'
             f'<span><b>支撑</b><strong>{safe_text(support)}</strong></span>'
             f'<span><b>压力</b><strong>{safe_text(pressure)}</strong></span>'
             '</div>'
