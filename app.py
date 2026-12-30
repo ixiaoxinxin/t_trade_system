@@ -8,6 +8,7 @@ from html import escape
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -24,6 +25,10 @@ from fixed_holdings import fixed_holding_codes, fixed_holding_name_map, mark_fix
 from common import normalize_code, safe_float
 from scheduled_refresh import read_state as read_scheduled_refresh_state
 from sqlite_store import load_dataframe, load_document, migrate_local_files_to_sqlite
+from breakout_reentry import restoration_zone
+from intraday_push_alerts import load_notified, old_buy_break
+from intraday_zone_status import sell_zone_void
+from weak_stock import buy_tickets, rebuy_net, save_buy_ticket, sell_legs, set_sell_leg
 from trade_journal import (
     TRADE_TYPE_OPTIONS,
     append_trade_record,
@@ -2443,6 +2448,7 @@ def render_t_holding_cards(
     holding_period_df: pd.DataFrame | None = None,
     intraday_ds_df: pd.DataFrame | None = None,
     view: str = "t-mode",
+    sell_first_legs: dict | None = None,
 ) -> None:
     """完整展示固定持仓操作信息，避免宽表横向滚动。"""
 
@@ -2478,6 +2484,11 @@ def render_t_holding_cards(
 
     cards = []
     holding_items = list(fixed_holding_name_map().items())
+    notification_state = load_notified(datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat())
+    try:
+        tracked_buys = buy_tickets(datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat())
+    except (OSError, sqlite3.Error):
+        tracked_buys = {}
     st.caption(f"共 {len(holding_items)} 只固定持仓")
     for code, configured_name in holding_items:
         decision = latest_row(decision_df, code)
@@ -2604,7 +2615,13 @@ def render_t_holding_cards(
                           or "13:00" <= market_now.strftime("%H:%M") < "15:00")
         ready = paired and fresh and inside_session
         executable = ready and mode in {"先买后卖", "先卖后买"} and execution_state.startswith("可执行")
+        buy_mark = notification_state.get(f"{code}:买", {})
+        buy_broken = old_buy_break(levels, buy_mark, as_of)
+        if buy_broken and mode == "先卖后买":
+            executable = False
         risk_signal = value(decision, "卖点信号")
+        if mode == "先买后卖" and risk_signal == "减仓":
+            executable = False
         risk_time = value(decision, "风控行情时间", default="时间未记录")
         risk_reason = value(decision, "风控依据", default="")
         market_read = value(levels, "盘面观察", default="暂无可用分时观察")
@@ -2612,9 +2629,12 @@ def render_t_holding_cards(
         structure_stamp = pd.to_datetime(value(levels, "走势确认时间", default=""), errors="coerce")
         structure_reason = value(levels, "分时结构说明", default="")
         revoked = "旧区间已撤销" in structure_reason
+        sell_invalid = revoked or sell_zone_void(levels)
         zone_available = not revoked and buy_range != "-" and sell_range != "-"
         preview_zone = value(levels, "区间类型") == "观察区间"
         executable = executable and zone_available
+        if sell_invalid and mode == "先卖后买":
+            executable = False
         if pd.notna(structure_stamp) and (
             0 <= (as_of - structure_stamp).total_seconds() < 360
             or price_source == "收盘价" and structure_stamp.date() == as_of.date()
@@ -2661,13 +2681,132 @@ def render_t_holding_cards(
             now_action = "正在同步当次区间与判断"
         elif risk_signal in {"止损", "清仓"}:
             now_action = f"风控拦截：{risk_signal}信号"
+        elif mode == "先买后卖" and risk_signal == "减仓":
+            now_action = "买区仅观察：风控提示减仓"
+        elif buy_broken and mode == "先卖后买":
+            now_action = "原买区失效，新反弹压力仅观察"
         elif not executable:
             now_action = execution_state if execution_state != "等待刷新" else trigger
         else:
             now_action = f"{mode}，到区间再确认"
         buy_action = (f"到 {buy_range} 看止跌" if executable else f"仅观察：{buy_range}") if zone_available else "新买区待确认"
         sell_action = (f"到 {sell_range} 看滞涨" if executable else f"仅观察：{sell_range}") if zone_available else "新卖区待确认"
+        if sell_invalid:
+            sell_action = "旧卖区已失效，等待新区间"
         zone_label = "计划" if executable else "观察" if preview_zone else "参考"
+        indicator_html = "".join(
+            f"<span><b>{label}</b>{safe_text(value(levels, label, default='数据不足') if quote_fresh else '等待新行情')}</span>"
+            for label in ("下杀衰竭", "均价修复", "弱转强")
+        )
+        rebuy_html, sell_action_html = "", f'<p><em>卖</em>{safe_text(sell_action)}</p>'
+        breakout_state = value(levels, "突破状态", default="") if ready else ""
+        breakout_html = f'<p><em>突破</em>{safe_text(breakout_state)}</p>' if breakout_state else ""
+        low_rebound_at = pd.to_datetime(value(levels, "低位反弹确认时间", default=""), errors="coerce")
+        low_rebound_until = pd.to_datetime(value(levels, "低位反弹有效至", default=""), errors="coerce")
+        low_rebound_floor = safe_float(value(levels, "低位反弹失效线", default=""))
+        if (inside_session and quote_fresh and pd.notna(low_rebound_at) and pd.notna(low_rebound_until)
+                and low_rebound_at <= as_of < low_rebound_until and 0 < low_rebound_floor <= safe_float(current_price)):
+            level = safe_float(value(levels, "低位反弹突破位", default=""))
+            breakout_html += (f'<p><em>低位反弹观察</em>{low_rebound_at:%H:%M} 两分钟收过 {level:.2f}'
+                              f'｜跌破 {low_rebound_floor:.2f} 失效｜不是买点，不解除止损</p>')
+        upside_at = pd.to_datetime(value(levels, "上攻观察时间", default=""), errors="coerce")
+        if quote_fresh and inside_session and pd.notna(upside_at) and 0 <= (as_of - upside_at).total_seconds() < 180:
+            breakout_html += (f'<p><em>上攻预警</em>{upside_at:%H:%M} 放量站过 {safe_text(value(levels, "上攻突破位"))}'
+                              f' · {safe_text(value(levels, "上攻量倍数"))} 倍量 · 非追买信号</p>')
+        ticket = tracked_buys.get(code)
+        if ticket:
+            target, floor = ticket["target"], ticket["floor"]
+            invalidated = notification_state.get(f"{code}:跟踪失效", {}).get("ticket") == ticket["stamp"]
+            invalidated = invalidated or quote_fresh and ("失效" in value(levels, "板块风控", default="") or 0 < safe_float(current_price) < floor)
+            status = "原计划失效" if invalidated else "跟踪中"
+            target_label, floor_label = (f"{p:.2f}" if p else "未确认" for p in (target, floor))
+            breakout_html += (f'<p><em>已买跟踪</em>{ticket["entry"]:.2f} × {ticket["shares"]} 股 · 可卖登记 {ticket["sellable"]} 股 · {status}<br>'
+                              f'退出观察 {target_label}｜失效线 {floor_label}</p>')
+        board = value(levels, "板块近5分钟", default="") if paired and quote_fresh else ""
+        if board:
+            breakout_html += f'<p><em>板块</em>近5分钟 {safe_text(board)}% · {safe_text(value(levels, "板块风控", default=""))}</p>'
+        index_direction = value(levels, "大盘分时方向", default="") if paired and quote_fresh else ""
+        if index_direction:
+            breakout_html += (f'<p><em>大盘</em>上证近5分钟 {safe_text(value(levels, "上证近5分钟"))}% · '
+                              f'{safe_text(index_direction)}｜个股相对 {safe_text(value(levels, "个股相对强度"))} 个百分点</p>')
+        if buy_broken:
+            breakout_html += f'<p><em>旧买区失效</em>{buy_mark["low"]:.2f}–{buy_mark["high"]:.2f} · {safe_text(buy_mark["broken_at"][-8:])}</p>'
+        rebound_expiry = pd.to_datetime(value(levels, "反弹压力有效至", default=""), errors="coerce")
+        if paired and quote_fresh and inside_session and pd.notna(rebound_expiry) and as_of < rebound_expiry:
+            breakout_html += f'<p><em>反弹压力</em>{safe_text(value(levels, "反弹压力观察区"))} · 待回踩确认</p>'
+        early_expiry = pd.to_datetime(value(levels, "早盘卖区有效至", default=""), errors="coerce")
+        if paired and quote_fresh and inside_session and pd.notna(early_expiry) and as_of < early_expiry:
+            breakout_html += f'<p><em>早盘卖区</em>{safe_text(value(levels, "早盘卖出观察区"))} · 仅观察</p>'
+        retest_expiry = pd.to_datetime(value(levels, "开盘冲高提醒有效至", default=""), errors="coerce")
+        if paired and quote_fresh and inside_session and pd.notna(retest_expiry) and as_of < retest_expiry:
+            breakout_html += f'<p><em>开盘</em>二次冲高未站稳 · 前高 {safe_text(value(levels, "开盘前高参考"))}</p>'
+        opening_expiry = pd.to_datetime(value(levels, "开盘承接有效至", default=""), errors="coerce")
+        if ready and pd.notna(opening_expiry) and as_of < opening_expiry and risk_signal not in {"止损", "清仓"}:
+            opening_hint = value(levels, "开盘承接状态", default="")
+            if opening_hint:
+                breakout_html += f'<p><em>开盘</em>{safe_text(opening_hint)} · 有效至 {opening_expiry:%H:%M:%S}</p>'
+        volume_watch = value(levels, "量价监控", default="") if ready else ""
+        if volume_watch and volume_watch != "量价无异常":
+            breakout_html += f'<p><em>量能</em>{safe_text(volume_watch)} · {safe_text(value(levels, "短窗量倍数"))} 倍</p>'
+        buy_action_html = f'<p><em>买</em>{safe_text(buy_action)}</p>'
+        recorded_leg = (sell_first_legs or {}).get(code)
+        action_heading = "执行"
+        if recorded_leg:
+            action_heading = "回补评估"
+            sold_time, sold, shares = recorded_leg
+            ask = safe_float(value(levels, "回补参考卖一"))
+            after_sale = pd.notna(repair_asof) and f"{repair_asof:%H:%M:%S}" >= sold_time
+            if ready and ask > 0 and after_sale:
+                net, percent = rebuy_net(sold, ask, shares)
+                detail_text = f"卖一 {ask:.2f} · 扣费及估算滑点后 {net:+.2f} 元（{percent:+.2f}%）"
+                restore = restoration_zone(levels, sold_time, as_of, repair_asof, ask)
+                if risk_signal in {"止损", "清仓"}:
+                    now_action = f"风控未解除：{risk_signal}"
+                elif restore:
+                    low, cap, _ = restore
+                    now_action = "恢复底仓观察，不算低价回补" if ask <= cap else "突破已守住，超过接回上限，不追"
+                    detail_text += f" · 恢复参考 {low:.2f}–{cap:.2f}"
+                elif not value(levels, "修复确认时间", default=""):
+                    now_action = "未确认止跌修复，净价差仅供观察"
+                elif percent < 0.20:
+                    now_action = "修复已确认，回补净价差不足"
+                else:
+                    now_action = "修复已确认，可评估回补价差"
+            else:
+                detail_text = "暂无成交后有效卖一，不估算净价差"
+                now_action = "等待成交后的有效卖一" if inside_session else "已登记卖出，当前非交易时段"
+            rebuy_html = (
+                f'<div class="holding-day-map"><b>已卖出，等回补</b>'
+                f'<span>{safe_text(f"{sold_time} · {shares} 股 · {sold:.2f} 元/股")}</span>'
+                f'<span>{safe_text(detail_text)}</span></div>'
+            )
+            buy_action_html = ""
+            sell_action_html = ""
+        card_buy, card_sell = (buy_range, sell_range) if zone_available else ("待确认", "待确认")
+        card_support, card_pressure = support, pressure
+        level_prefix, price_note = "", ""
+        if not zone_available:
+            anchor_time = pd.to_datetime(value(levels, "全天地图时间", default=""), errors="coerce")
+            anchor_buy = value(levels, "全天合理买区")
+            anchor_sell = value(levels, "全天合理卖区")
+            if pd.notna(anchor_time) and anchor_buy != "-" and anchor_sell != "-":
+                card_buy, card_sell = anchor_buy, anchor_sell
+                card_support = value(levels, "全天锚定支撑")
+                card_pressure = value(levels, "全天锚定压力")
+                zone_label, level_prefix = "早盘参考", "早盘"
+                price_note = f"早盘参考 · {anchor_time:%m-%d %H:%M} · 当前无有效区间，不可执行"
+        if sell_invalid:
+            card_sell = "已失效"
+            if not revoked and buy_range != "-":
+                card_buy, zone_label = buy_range, "观察"
+            price_note = "旧卖区已失效；其他价格仅作观察。"
+        if zone_available or (sell_invalid and card_buy not in {"-", "待确认"} and not revoked):
+            stamps = []
+            for side, column in (("买", "买区更新时间"), ("卖", "卖区更新时间")):
+                stamp = pd.to_datetime(value(levels, column, default=""), errors="coerce")
+                if pd.notna(stamp) and (side != "卖" or not sell_invalid):
+                    stamps.append(f"{side}区价格更新 {stamp:%H:%M:%S}")
+            price_note = " · ".join(filter(None, [price_note, *stamps]))
 
         close_time = pd.to_datetime(value(holding_period, "生成时间", default=""), errors="coerce")
         close_is_today = pd.notna(close_time) and close_time.date() == datetime.now().date()
@@ -2719,22 +2858,25 @@ def render_t_holding_cards(
             '<h4>'
             f'<span class="holding-name">{safe_text(name)}</span>'
             f'<small>{safe_text(code)} · {quote_label} {safe_text(current_price)}</small>'
-            f'<time class="holding-refresh">行情 {safe_text(quote_time_text)} · 计算 {safe_text(refresh_time_label)}</time>'
+            f'<time class="holding-refresh">行情 {safe_text(quote_time_text)} · 判断 {safe_text(refresh_time_label)}</time>'
             '</h4>'
             f'<div class="holding-day-map"><b>早盘定性</b><strong>{safe_text(daily_bias)}</strong>'
             f'<span>当前走势：{safe_text(current_trend)} · {safe_text(zone_status)}</span>'
             f'<span>{safe_text(structure_reason)}</span></div>'
             f'{repair_html}'
-            f'<div class="holding-now"><b>执行</b><strong>{safe_text(now_action)}</strong>'
+            f'<div class="holding-day-map">{indicator_html}</div>'
+            f'{rebuy_html}'
+            f'<div class="holding-now"><b>{action_heading}</b><strong>{safe_text(now_action)}</strong>'
             f'<p><em>盘面</em>{safe_text(market_read)}</p><p><em>空间</em>{safe_text(space_read)}</p>'
             f'<p><em>风控</em>{safe_text(risk_signal)} · {safe_text(risk_time)} {safe_text(risk_reason)}</p>'
-            f'<p><em>买</em>{safe_text(buy_action)}</p><p><em>卖</em>{safe_text(sell_action)}</p></div>'
+            f'{buy_action_html}{sell_action_html}{breakout_html}</div>'
             '<div class="holding-keydata">'
-            f'<span><b>{zone_label}买区</b><strong>{safe_text(buy_range if zone_available else "待确认")}</strong></span>'
-            f'<span><b>{zone_label}卖区</b><strong>{safe_text(sell_range if zone_available else "待确认")}</strong></span>'
-            f'<span><b>支撑</b><strong>{safe_text(support)}</strong></span>'
-            f'<span><b>压力</b><strong>{safe_text(pressure)}</strong></span>'
+            f'<span><b>{zone_label}买区</b><strong>{safe_text(card_buy)}</strong></span>'
+            f'<span><b>{zone_label}卖区</b><strong>{safe_text(card_sell)}</strong></span>'
+            f'<span><b>{level_prefix}支撑</b><strong>{safe_text(card_support)}</strong></span>'
+            f'<span><b>{level_prefix}压力</b><strong>{safe_text(card_pressure)}</strong></span>'
             '</div>'
+            + (f'<p class="holding-price-note">{safe_text(price_note)}</p>' if price_note else "") +
             f'<div class="holding-overnight"><b>收盘</b><strong>{safe_text(overnight_action)}</strong></div>'
             '<details class="holding-details"><summary>查看依据</summary>'
             f'<p>早盘地图：中枢 {safe_text(daily_fair)} · {safe_text(daily_location)}（{safe_text(daily_location_score)}） · {safe_text(daily_structure)}</p>'
@@ -2769,6 +2911,7 @@ def render_t_holding_cards(
         .holding-card h4 .holding-name { color:#f3f4f6; }
         .holding-card h4 small { color:#9ca3af; font-size:16px; font-weight:500; }
         .holding-card h4 .holding-refresh { color:#6b7280; font-size:13px; font-style:normal; font-weight:500; white-space:nowrap; }
+        .holding-card .holding-price-note { color:#9ca3af; font-size:13px; margin:8px 0; }
         .holding-now,.holding-overnight { border-radius:6px; padding:14px 16px; margin:10px 0; }
         .holding-day-map { padding:10px 0 12px; border-bottom:1px solid rgba(148,163,184,.22); }
         .holding-day-map b { color:#9ca3af; font-size:14px; margin-right:10px; }
@@ -2868,12 +3011,18 @@ def render_t_mode_live_refresh() -> None:
     prefix = "后台每60秒自动计算" if is_intraday_live_window(now) else "当前为非交易时段"
     st.caption(f"{prefix}；行情 {quote_time} · 盘中DS {ds_time} · 收盘判断 {close_time}")
 
+    try:
+        legs = sell_legs(datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat())
+    except (OSError, sqlite3.Error):
+        legs = {}
+        st.warning("暂时无法读取已登记的卖出记录。")
     render_t_holding_cards(
         decision_df,
         levels_df,
         holding_period_df,
         intraday_ds_df,
         view="combined",
+        sell_first_legs=legs,
     )
 
 
@@ -2939,6 +3088,58 @@ def render_t_mode_panel() -> None:
         """,
         unsafe_allow_html=True,
     )
+
+    with st.expander("登记买入 / 跟踪退出"):
+        names = fixed_holding_name_map()
+        now = datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
+        with st.form("track_buy_leg"):
+            buy_code = st.selectbox("买入标的", list(names), format_func=names.get)
+            ca, cb, cc = st.columns(3)
+            entry = ca.number_input("已成交均价", min_value=0.0, step=0.01, format="%.2f")
+            size = cb.number_input("已买股数", min_value=0, step=1)
+            sellable = cc.number_input("预留可卖底仓股数", min_value=0, step=1)
+            keep = st.form_submit_button("登记并锁定跟踪")
+            finish = st.form_submit_button("结束该股跟踪")
+        if keep and (entry <= 0 or size <= 0 or sellable > size):
+            st.warning("请填已成交的价格和股数，可卖底仓不可超过跟踪股数。")
+        elif keep or finish:
+            try:
+                ticket = None
+                if keep:
+                    snapshot = pd.read_csv(OPENING_LEVELS_FILE, dtype={"股票代码": str})
+                    rows = snapshot[snapshot["股票代码"].eq(buy_code)].tail(1)
+                    row = rows.iloc[0] if not rows.empty else {}
+                    quote_stamp = pd.to_datetime(row.get("实时行情时间"), errors="coerce")
+                    current = row.get("价格来源") == "实时行情" and pd.notna(quote_stamp) and 0 <= (now - quote_stamp).total_seconds() <= 120
+                    target = safe_float(row.get("盘面最近压力")) if current else 0
+                    floor = safe_float(row.get("支撑位")) if current else 0
+                    ticket = {"entry": entry, "shares": size, "sellable": sellable, "stamp": str(now),
+                              "target": target if target > entry else 0, "floor": floor if 0 < floor < entry else 0}
+                save_buy_ticket(now.date().isoformat(), buy_code, ticket)
+                st.success("已登记跟踪，未下单" if keep else "已结束跟踪")
+            except (OSError, sqlite3.Error, ValueError):
+                st.error("未能保存跟踪，请稍后重试。")
+
+    with st.expander("登记卖出 / 结束回补跟踪"):
+        holdings = fixed_holding_name_map()
+        now = datetime.now(ZoneInfo("Asia/Shanghai"))
+        with st.form("sell_first_leg"):
+            code = st.selectbox("标的", list(holdings), format_func=lambda code: holdings[code])
+            sale_col, shares_col, time_col = st.columns(3)
+            sale = sale_col.number_input("卖出成交均价", min_value=0.0, step=0.01, format="%.2f")
+            shares = shares_col.number_input("待回补股数", min_value=0, step=1)
+            sold_time = time_col.time_input("卖出成交时间", value=now.time().replace(microsecond=0), step=60)
+            save = st.form_submit_button("登记卖出")
+            clear = st.form_submit_button("结束该股回补跟踪")
+        if save or clear:
+            if save and (sale <= 0 or shares <= 0 or sold_time > now.time()):
+                st.warning("请输入已经成交的均价、股数和时间。")
+            else:
+                try:
+                    set_sell_leg(now.date().isoformat(), code, (sold_time.strftime("%H:%M:%S"), sale, shares) if save else None)
+                    st.success("已登记，未下单" if save else "已结束回补跟踪")
+                except (OSError, sqlite3.Error):
+                    st.error("无法保存回补跟踪，请重试。")
 
     if st.button("立即刷新做T判断与支撑压力", key="manual_live_t_mode_refresh", width="stretch"):
         with st.spinner("正在获取最新分时行情并重新计算..."):

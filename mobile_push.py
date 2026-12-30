@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 import pandas as pd
 
 from common import load_yaml_config, safe_float
+from llm_labeler import load_local_env
 
 
 CONFIG_FILE = Path("config.yaml")
@@ -44,12 +45,15 @@ def pct(value: Any, digits: int = 1, default: str = "-") -> str:
 
 
 def pushplus_config() -> dict[str, Any]:
+    load_local_env()
+    token = os.getenv("PUSHPLUS_TOKEN", "").strip()
     defaults = {"sell_signal": {"pushplus": DEFAULT_PUSHPLUS_CONFIG}}
     config = load_yaml_config(CONFIG_FILE, defaults)
-    return config.get("sell_signal", {}).get("pushplus", DEFAULT_PUSHPLUS_CONFIG)
+    settings = config.get("sell_signal", {}).get("pushplus", DEFAULT_PUSHPLUS_CONFIG)
+    return {**settings, "token": token or settings.get("token", "")}
 
 
-def send_pushplus_message(title: str, content: str, template: str = "html") -> bool:
+def send_pushplus_message(title: str, content: str, template: str = "html", *, timeout: int = 10) -> bool:
     config = pushplus_config()
     if not config.get("enabled", True):
         print("PushPlus 未启用。")
@@ -65,6 +69,7 @@ def send_pushplus_message(title: str, content: str, template: str = "html") -> b
         "title": title,
         "content": content,
         "template": template,
+        "channel": "wechat",
     }
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = Request(
@@ -75,12 +80,13 @@ def send_pushplus_message(title: str, content: str, template: str = "html") -> b
     )
 
     try:
-        with urlopen(req, timeout=10) as response:
-            raw = response.read().decode("utf-8", errors="ignore")
-            print(f"PushPlus 返回：{raw}")
-            return True
+        with urlopen(req, timeout=timeout) as response:
+            result = json.load(response)
+            accepted = str(result.get("code")) == "200"
+            print("PushPlus 已接收推送请求。" if accepted else "PushPlus 未接受推送请求。")
+            return accepted
     except Exception as exc:
-        print(f"PushPlus 推送失败：{exc}")
+        print(f"PushPlus 推送失败：{type(exc).__name__}")
         return False
 
 

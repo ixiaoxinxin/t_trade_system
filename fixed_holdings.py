@@ -14,16 +14,18 @@ from ds_analysis import call_ds_analysis, compact_records
 
 
 FIXED_HOLDINGS = [
+    {"股票代码": "601899", "股票名称": "紫金矿业"},
+    {"股票代码": "002213", "股票名称": "大为股份"},
+    {"股票代码": "002655", "股票名称": "共达电声"},
+    {"股票代码": "002497", "股票名称": "雅化集团"},
+    {"股票代码": "603938", "股票名称": "三孚股份"},
     {"股票代码": "600096", "股票名称": "云天化"},
     {"股票代码": "600198", "股票名称": "大唐电信"},
     {"股票代码": "000725", "股票名称": "京东方A"},
     {"股票代码": "002192", "股票名称": "融捷股份"},
     {"股票代码": "603799", "股票名称": "华友钴业"},
-    {"股票代码": "002213", "股票名称": "大为股份"},
-    {"股票代码": "002497", "股票名称": "雅化集团"},
     {"股票代码": "300623", "股票名称": "捷捷微电"},
     {"股票代码": "002466", "股票名称": "天齐锂业"},
-    {"股票代码": "601899", "股票名称": "紫金矿业"},
 ]
 
 FIXED_REASON = "固定持仓每日跟踪"
@@ -506,6 +508,13 @@ def sort_fixed_holdings_first(df: pd.DataFrame) -> pd.DataFrame:
 
     sort_cols = ["_fixed_rank"]
     ascending = [True]
+    if "股票代码" in result.columns:
+        fixed_order = {code: rank for rank, code in enumerate(fixed_holding_name_map())}
+        result["_fixed_position"] = result["股票代码"].map(normalize_code).map(fixed_order).where(
+            result["_fixed_rank"].eq(0)
+        ).fillna(len(fixed_order))
+        sort_cols.append("_fixed_position")
+        ascending.append(True)
 
     if "隔夜建议等级" in result.columns:
         grade_order = {"A": 1, "B": 2, "C": 3, "持仓": 4, "D": 5}
@@ -520,7 +529,7 @@ def sort_fixed_holdings_first(df: pd.DataFrame) -> pd.DataFrame:
             ascending.append(False)
 
     result = result.sort_values(sort_cols, ascending=ascending)
-    return result.drop(columns=[col for col in ["_fixed_rank", "_grade_rank"] if col in result.columns]).reset_index(drop=True)
+    return result.drop(columns=["_fixed_rank", "_fixed_position", "_grade_rank"], errors="ignore").reset_index(drop=True)
 
 
 def enrich_watchlist_with_fixed_holdings(

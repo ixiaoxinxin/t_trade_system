@@ -8,10 +8,50 @@ from contextlib import closing
 from pathlib import Path
 
 import pandas as pd
+from common import safe_float
 
 
 NET_TARGET = 0.20
 SLIPPAGE = 0.10
+
+
+def buy_veto(trend_gate: str, recovery: dict) -> str:
+    phase = recovery.get("盘面观察", "")
+    if str(trend_gate).startswith("禁止低吸"):
+        return "趋势未止跌，禁止低吸"
+    if not phase or (not recovery.get("修复确认时间") and ("均价下" in phase or "等待5分钟确认" in phase)):
+        return "分时修复未确认"
+    net = safe_float(recovery.get("盘面剩余净空间"), None)
+    if net is None or safe_float(recovery.get("盘面最近压力")) <= 0:
+        return "缺少最近压力，无法验证净空间"
+    if net < NET_TARGET:
+        return f"到最近压力 {safe_float(recovery['盘面最近压力']):.2f} 净空间 {net:.2f}%，不足 {NET_TARGET:.2f}%"
+    return ""
+
+
+def rebound_pressure(minutes: pd.DataFrame, as_of) -> dict:
+    """Prior minute highs provide an observed ceiling, not an execution signal."""
+    if not {"datetime", "high", "low", "close"} <= set(minutes):
+        return {}
+    now = pd.Timestamp(as_of)
+    hm = now.strftime("%H:%M")
+    if not ("09:50" <= hm < "11:30" or "13:12" <= hm < "14:57"):
+        return {}
+    start = now.normalize() + pd.Timedelta(hours=9 if now.hour < 12 else 13, minutes=31 if now.hour < 12 else 1)
+    bars = (minutes[minutes["datetime"].between(start, now.floor("min"))]
+            .drop_duplicates("datetime", keep="last").set_index("datetime").sort_index().tail(13))
+    if (len(bars) < 9 or now - bars.index[-1] >= pd.Timedelta(seconds=90)
+            or not bars.index.equals(pd.date_range(bars.index[0], bars.index[-1], freq="min"))):
+        return {}
+    prior, last = bars.iloc[:-1], bars.iloc[-1]
+    ceiling, floor = float(prior.high.max()), float(prior.low.min())
+    if not 0 < floor < ceiling or ceiling / floor < 1.006 or prior.close.iloc[-1] < floor * 1.003:
+        return {}
+    width = min(0.05, max(0.02, round(float((prior.high - prior.low).median()) * 0.5, 2)))
+    low = round(ceiling - width, 2)
+    return {"反弹压力观察区": f"{low:.2f}-{ceiling:.2f}", "反弹压力分钟": str(bars.index[-1]),
+            "反弹压力触及": "是" if last.high >= low and last.low <= ceiling else "否",
+            "反弹压力有效至": str(bars.index[-1] + pd.Timedelta(seconds=90))}
 
 
 def recovery_bars(minutes: pd.DataFrame, as_of: datetime, *, latest_segment: bool = False) -> pd.DataFrame:

@@ -20,6 +20,8 @@ LOG_DIR = Path("logs")
 LOCK_FILE = LOG_DIR / "scheduled_refresh.lock"
 CHECK_INTERVAL_SECONDS = 2
 COMMAND_TIMEOUT_SECONDS = 60 * 45
+_alert_process: subprocess.Popen | None = None
+_fast_alert_process: subprocess.Popen | None = None
 FAST_COMMAND_TIMEOUTS = {
     "intraday-ds-advice": 35,
     "intraday-ds-force": 35,
@@ -399,10 +401,37 @@ def refresh_price_pair() -> list[dict[str, Any]]:
     return [levels, run_main_command("t-mode", migrate=False)]
 
 
+def start_intraday_alerts() -> None:
+    global _alert_process
+    if _alert_process is not None and _alert_process.poll() is None:
+        return
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with (LOG_DIR / "intraday_push.log").open("a") as log:
+            _alert_process = subprocess.Popen(
+                [sys.executable, "-u", "intraday_push_alerts.py"], stdout=log, stderr=subprocess.STDOUT,
+            )
+    except OSError as exc:
+        append_log(f"[{now_text()}] intraday alerts unavailable: {type(exc).__name__}")
+
+
+def keep_fast_alerts_running() -> None:
+    global _fast_alert_process
+    if _fast_alert_process is not None and _fast_alert_process.poll() is None:
+        return
+    try:
+        with (LOG_DIR / "intraday_push.log").open("a") as log:
+            _fast_alert_process = subprocess.Popen([sys.executable, "-u", "intraday_push_alerts.py", "--fast"],
+                                                   stdout=log, stderr=subprocess.STDOUT)
+    except OSError as exc:
+        append_log(f"[{now_text()}] fast alerts unavailable: {type(exc).__name__}")
+
+
 def record_price_refresh(state: dict[str, Any], minute: str, results: list[dict[str, Any]]) -> None:
     state["last_live_minute"] = minute
     if len(results) == 2 and all(item["success"] for item in results):
         state["last_live_refresh_at"] = now_text()
+        start_intraday_alerts()
 
 
 def run_job(job: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
@@ -544,6 +573,7 @@ def scheduler_loop(*, once: bool = False) -> None:
             return
         append_log(f"[{now_text()}] scheduled refresh daemon started")
         while True:
+            keep_fast_alerts_running()
             run_due_jobs()
             run_intraday_minute_refresh()
             time.sleep(CHECK_INTERVAL_SECONDS)

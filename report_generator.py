@@ -475,12 +475,12 @@ def make_final_decision_table(decision_df: pd.DataFrame, *, fixed_only: bool | N
     return "\n".join(lines) + "\n"
 
 
-def filter_trade_pool_by_market(df: pd.DataFrame) -> pd.DataFrame:
+def filter_trade_pool_by_market(df: pd.DataFrame, market: dict | None = None) -> pd.DataFrame:
     """
     根据市场环境过滤交易池。
     """
 
-    env = MARKET_ENV.get("市场环境", "未知")
+    env = (MARKET_ENV if market is None else market).get("市场环境", "未知")
 
     if env == "情绪冰点":
         return df.iloc[0:0].copy()
@@ -498,12 +498,7 @@ def filter_trade_pool_by_market(df: pd.DataFrame) -> pd.DataFrame:
     ].copy()
 
 
-def generate_daily_plan() -> None:
-    df, source_name = read_source_data()
-
-    if df.empty:
-        raise ValueError("输入数据为空，无法生成交易计划")
-
+def rank_plan_candidates(df: pd.DataFrame) -> pd.DataFrame:
     df = ensure_columns(df)
 
     df = apply_sector_filter(df)
@@ -513,7 +508,14 @@ def generate_daily_plan() -> None:
         ascending=[True, False]
     ).reset_index(drop=True)
 
-    df = apply_sector_concentration_limit(df)
+    return apply_sector_concentration_limit(df)
+
+
+def generate_daily_plan() -> None:
+    df, source_name = read_source_data()
+    if df.empty:
+        raise ValueError("输入数据为空，无法生成交易计划")
+    df = rank_plan_candidates(df)
 
     trade_df = filter_trade_pool_by_market(df)
     watch_df = df[df["隔夜建议等级"] == "C"].copy()

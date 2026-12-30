@@ -753,7 +753,7 @@ def write_minute_cache(symbol: str, period: str, df: pd.DataFrame):
     df.to_csv(cache_file, index=False, encoding="utf-8-sig")
 
 
-def get_stock_minute_sina(symbol: str, period: str = "1") -> pd.DataFrame:
+def get_stock_minute_sina(symbol: str, period: str = "1", *, exchange_index: bool = False) -> pd.DataFrame:
     """
     新浪分钟数据
 
@@ -772,7 +772,7 @@ def get_stock_minute_sina(symbol: str, period: str = "1") -> pd.DataFrame:
     """
 
     code = normalize_code(symbol)
-    sina_symbol = to_sina_symbol(code)
+    sina_symbol = symbol if exchange_index else to_sina_symbol(code)
 
     scale = "1" if str(period) == "1" else "5"
 
@@ -781,7 +781,7 @@ def get_stock_minute_sina(symbol: str, period: str = "1") -> pd.DataFrame:
         f"?symbol={sina_symbol}&scale={scale}&ma=no&datalen=320"
     )
 
-    response = request_get(url, timeout=10)
+    response = request_get(url, timeout=3 if exchange_index else 10)
     text = response.text
 
     start = text.find("[")

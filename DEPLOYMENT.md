@@ -1,5 +1,11 @@
 # 实盘工作台线上部署
 
+## 从 2027 基线启动
+
+`baseline/2027` 是源码基线，不附带个人账本、运行缓存或已训练权重。已有实例升级前先备份自己的交易数据库和账本，再迁移；不要用全新目录替换现有实盘数据。
+
+全新实例安装 `requirements.txt` 后，可以用 `TZ=Asia/Shanghai streamlit run app.py` 启动页面。需要调度时另起 `TZ=Asia/Shanghai python scheduled_refresh.py --daemon`，或使用下面的容器配置。实时报表、样本库和模型由数据刷新与盘后任务逐步生成；没有历史数据时，页面留空不代表程序故障。密钥只放服务环境变量，不提交到 Git。
+
 ## 推荐部署方式
 
 当前系统是 Streamlit + Python 服务，线上推荐使用 Render Docker Web Service。

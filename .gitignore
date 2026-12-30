@@ -9,3 +9,13 @@ docs/.obsidian/
 logs/
 output/opening_repair.sqlite3*
 output/intraday_recovery.sqlite3*
+output/weak_stock.sqlite3*
+output/intraday_push_state.json
+
+# Local market data, generated models, reports and trading records.
+/cache/
+/history/
+/data/dataset/
+/data/models/
+/output/*
+!/output/tail_input_template.csv

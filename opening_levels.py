@@ -16,15 +16,20 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from breakout_reentry import breakout_factor
+from intraday_zone_status import stamp_zones, upside_watch
+from opening_acceptance import opening_acceptance, opening_failed_retest, opening_sell_watch
+from intraday_volume_watch import volume_watch
 from common import load_yaml_config, normalize_code, safe_float
 from commodity_guidance import apply_commodity_guidance, linked_symbols, load_commodity_guidance, load_sector_map
 from daily_price_map import blend_execution_with_daily_map, build_daily_price_map
-from data_provider import get_all_stocks, get_stock_daily, get_stock_minute, get_stock_realtime_quote
+from data_provider import get_all_stocks, get_stock_daily, get_stock_minute, get_stock_minute_sina, get_stock_realtime_quote
+from intraday_market_gate import SECTOR_CODES, market_t_gate, sector_minutes, sector_pressure
 from fixed_holdings import FIXED_HOLDINGS
-from intraday_recovery import recovery_snapshot
+from intraday_recovery import buy_veto, rebound_pressure, recovery_snapshot
 from intraday_structure import current_structure
+from weak_stock import low_rebound_watch, sector_ticks, weak_observations
 from llm_labeler import load_local_env
-from mobile_push import build_mobile_opening_levels_html, send_pushplus_message
 from opening_repair import load_opening_repair, opening_repair, record_opening_repair
 from personal_t_calibration import apply_personal_calibration, load_personal_profile
 
@@ -714,6 +719,8 @@ def calculate_precise_intraday_plan(
     trade_summary: dict[str, Any],
     daily_map: dict[str, Any] | None = None,
     market_as_of: datetime | None = None,
+    previous_high: float = 0.0,
+    previous_close: float = 0.0,
 ) -> tuple[dict[str, float], dict[str, Any]]:
     """Convert broad technical levels into a short-lived, cost-aware intraday T plan."""
     fallback = {
@@ -885,6 +892,11 @@ def calculate_precise_intraday_plan(
             probability -= 0.10
         probability = min(0.95, max(0.05, probability))
     enough_space = reachable_pct >= minimum_gross_pct and net_space_pct >= 0.20
+    breakout = breakout_factor(today, market_as_of, current_price) if market_as_of is not None else {}
+    volume_state = volume_watch(today, market_as_of, current_price) if market_as_of is not None else {}
+    opening_state = opening_acceptance(today, market_as_of, current_price, previous_high) if market_as_of is not None else {}
+    opening_retest = opening_failed_retest(today, market_as_of, current_price) if market_as_of is not None else {}
+    early_sell = opening_sell_watch(today, market_as_of, previous_close) if market_as_of is not None else {}
     confirmed = bool(confirmation["sell"] if path == "先卖后买" else confirmation["buy"])
     strong_day_sell_block = (
         not structure and path == "先卖后买"
@@ -902,7 +914,15 @@ def calculate_precise_intraday_plan(
         else "止跌确认" if confirmed
         else "等待止跌确认"
     )
-    if structure and not usable_zone:
+    if opening_state and path == "先卖后买":
+        execution = f"不先卖：{opening_state['开盘承接状态']}"
+    elif breakout and path == "先卖后买":
+        execution = f"不先卖：{breakout['突破状态']}"
+    elif volume_state.get("拦截路径") == path:
+        execution = f"不做T：{volume_state['量价监控']}"
+    elif early_sell and (not usable_zone or structure.get("preview")):
+        execution = "早盘卖区仅观察，正式做T未确认"
+    elif structure and not usable_zone:
         execution = f"不做T：{structure['reason']}" if "support" not in structure else "不做T：分时区间太窄"
     elif not usable_zone:
         execution = "不做T：近期分时尚未形成有效区间"
@@ -933,6 +953,11 @@ def calculate_precise_intraday_plan(
         "sell_high": sell_high if usable_zone else 0.0,
     })
     meta = {
+        **breakout,
+        **volume_state,
+        **opening_state,
+        **opening_retest,
+        **early_sell,
         "日内路径建议": path,
         "执行状态": execution,
         "闭环概率": round(probability * 100, 1),
@@ -1237,6 +1262,18 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
     commodity_guidance = load_commodity_guidance()
     sector_map = load_sector_map()
     personal_profile = load_personal_profile()
+    sector_frames = {}
+    try:
+        index_minutes = standardize_minute(get_stock_minute_sina("sh000001", exchange_index=True))
+    except (OSError, ValueError):
+        index_minutes = pd.DataFrame()
+    try:
+        sector_history = sector_ticks(
+            read_csv(Path("output/sector_rotation.csv")),
+            datetime.now(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None),
+        )
+    except (OSError, sqlite3.Error, ValueError):
+        sector_history = {}
     for item in targets:
         code = normalize_code(item.get("股票代码", ""))
         name = str(item.get("股票名称", ""))
@@ -1329,6 +1366,8 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             trade,
             daily_map,
             market_as_of=pd.Timestamp(price_time) if price_source == "收盘价" else china_now,
+            previous_high=prev_high,
+            previous_close=prev_close,
         )
         multi_timeframe["levels"] = levels
         if commodity_symbols:
@@ -1342,13 +1381,19 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
         quote_stamp = pd.to_datetime(price_time, errors="coerce")
         repair = {}
         recovery = {}
+        weakness = {}
+        rebound = {}
+        fresh_price = 0.0
         if pd.notna(quote_stamp) and quote_stamp.date() == china_now.date():
             fresh_price = current_price if price_source == "实时行情" else 0
             if not timedelta(0) <= china_now - quote_stamp <= timedelta(minutes=2):
                 fresh_price = 0
             if fresh_price > 0:
-                fresh_price = max(fresh_price, safe_float(quote.get("卖一", 0)))
-                recovery = recovery_snapshot(minute_df, china_now, fresh_price, trade["median_cost_pct"])
+                ask = safe_float(quote.get("卖一", 0))
+                recovery = recovery_snapshot(minute_df, china_now, ask or fresh_price, trade["median_cost_pct"])
+                weakness = weak_observations(minute_df, china_now, recovery, prev_close, sector_history.get(sector_name, []))
+                weakness.update(low_rebound_watch(minute_df, min(china_now, quote_stamp), fresh_price))
+                rebound = rebound_pressure(minute_df, china_now)
             repair = opening_repair(
                 minute_df, china_now, prev_close, safe_float(quote.get("今开", 0)),
                 fresh_price, levels["pressure"], trade["median_cost_pct"],
@@ -1360,6 +1405,23 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
                     repair = load_opening_repair(quote_date, code) or repair
             except (OSError, sqlite3.Error) as exc:
                 print(f"{code} 开盘修复存档失败：{exc}")
+        buy_block = buy_veto(intraday_trend["trend_gate"], recovery)
+        market_gate = market_t_gate(minute_df, index_minutes, min(china_now, quote_stamp)) if pd.notna(quote_stamp) and fresh_price > 0 else {}
+        market_reason = market_gate.get("大盘T门槛", "")
+        sector_gate = {}
+        if fresh_price > 0 and sector_name in SECTOR_CODES:
+            if sector_name not in sector_frames:
+                sector_frames[sector_name] = sector_minutes(sector_name)
+            sector_gate = sector_pressure(minute_df, sector_frames[sector_name], min(china_now, quote_stamp))
+        board_reason = sector_gate.get("板块风控", "")
+        if board_reason:
+            buy_block = board_reason
+        if market_reason.startswith("大盘走弱"):
+            buy_block = buy_block or market_reason
+        if market_reason.startswith("大盘回升") and precise_meta.get("执行状态") == "可执行：先卖后买":
+            precise_meta["执行状态"] = f"卖区仅观察：{market_reason}"
+        if buy_block and precise_meta.get("执行状态") == "可执行：先买后卖":
+            precise_meta["执行状态"] = f"买区仅观察：{buy_block}"
         row = {
             "刷新时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "股票代码": code,
@@ -1377,6 +1439,8 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             "当前价": round(current_price, 2) if current_price else "",
             "实时行情时间": price_time,
             "价格来源": price_source,
+            "回补参考卖一": quote.get("卖一", "") if price_source == "实时行情" else "",
+            "入区参考买一": quote.get("买一", "") if price_source == "实时行情" else "",
             "区间口径": level_basis,
             "所属板块": sector_name,
             **commodity_meta,
@@ -1384,6 +1448,12 @@ def build_stock_rows(stock_code: str = "", stock_name: str = "") -> list[dict[st
             **precise_meta,
             **repair,
             **recovery,
+            **rebound,
+            **(upside_watch(minute_df, china_now, current_price) if fresh_price > 0 else {}),
+            **market_gate,
+            **sector_gate,
+            "买入拦截依据": buy_block,
+            **weakness,
             "全天定性": daily_map["daily_bias"],
             "全天位置": daily_map["daily_location"],
             "全天位置分": daily_map["location_score"],
@@ -1461,10 +1531,14 @@ def run_opening_levels(
     stock_code: str | None = None,
     stock_name: str | None = None,
     use_ai: bool = True,
-    send_push: bool = True,
 ) -> pd.DataFrame:
     config = load_yaml_config("config.yaml", DEFAULT_CONFIG)
     rows = build_stock_rows(stock_code or "", stock_name or "")
+    try:
+        previous = read_csv(OUTPUT_CSV)
+    except (OSError, ValueError):
+        previous = pd.DataFrame()
+    stamp_zones(rows, previous)
     ok_rows = [row for row in rows if row.get("状态") == "成功"]
     api_usage: list[dict[str, Any]] = []
     if use_ai and ok_rows:
@@ -1493,14 +1567,12 @@ def run_opening_levels(
     for row in rows:
         print(f"行情检查 {row.get('股票名称', '')}：{row.get('价格来源', row.get('状态', ''))} "
               f"{row.get('实时行情时间', '')}；{row.get('分时结构说明', row.get('执行状态', ''))}")
-    if send_push:
-        send_pushplus_message("A股隔日T开盘区间", build_mobile_opening_levels_html(df))
     return df
 
 
 def run_opening_levels_live(stock_code: str | None = None) -> pd.DataFrame:
     """Refresh minute-level zones without DS calls or mobile push."""
-    return run_opening_levels(stock_code=stock_code, use_ai=False, send_push=False)
+    return run_opening_levels(stock_code=stock_code, use_ai=False)
 
 
 if __name__ == "__main__":

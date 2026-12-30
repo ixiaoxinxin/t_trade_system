@@ -22,7 +22,6 @@ import pandas as pd
 from data_provider import get_stock_minute, get_stock_realtime_quote
 from common import load_yaml_config, normalize_code, safe_float
 from contracts import FINAL_WATCHLIST_REQUIRED_COLUMNS, validate_csv_columns
-from mobile_push import build_mobile_sell_signal_html, send_pushplus_message as send_mobile_pushplus_message
 
 
 FINAL_WATCHLIST_FILE = Path("output/final_watchlist.csv")
@@ -253,14 +252,14 @@ def get_sell_signal(
     return "持有", "当前未触发止盈/止损，继续观察。"
 
 
-def build_sell_signal_row(row: pd.Series, market_env: dict) -> dict | None:
+def build_sell_signal_row(row: pd.Series, market_env: dict, *, quote: dict | None = None, quote_as_of=None) -> dict | None:
     symbol = normalize_code(row.get("股票代码", ""))
     name = str(row.get("股票名称", ""))
     fixed_flag = str(row.get("固定持仓", "否"))
     fixed_reason = str(row.get("置顶原因", ""))
     refresh_status = str(row.get("行情刷新状态", ""))
 
-    quote = get_stock_realtime_quote(symbol)
+    quote = get_stock_realtime_quote(symbol) if quote is None else quote
     quote_current_price = safe_float(quote.get("最新价", 0))
     quote_high_price = safe_float(quote.get("最高", 0))
     quote_low_price = safe_float(quote.get("最低", 0))
@@ -305,6 +304,12 @@ def build_sell_signal_row(row: pd.Series, market_env: dict) -> dict | None:
         return None
 
     minute_df = get_today_minute_data(symbol)
+    if quote_as_of is not None:
+        if minute_df.empty:
+            return None
+        minute_df = minute_df[minute_df["datetime"].between(quote_as_of.normalize(), quote_as_of.floor("min"))]
+        if minute_df.empty or quote_as_of - minute_df["datetime"].max() > pd.Timedelta(minutes=3):
+            return None
 
     if minute_df.empty and quote_current_price <= 0:
         if fixed_flag == "是":
@@ -528,10 +533,6 @@ def build_markdown(signal_df: pd.DataFrame) -> str:
     return md
 
 
-def send_pushplus_message(title: str, content: str, template: str = "html") -> bool:
-    return send_mobile_pushplus_message(title=title, content=content, template=template)
-
-
 def run_sell_signal_engine() -> None:
     OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
 
@@ -551,12 +552,6 @@ def run_sell_signal_engine() -> None:
     print(f"CSV：{OUTPUT_CSV}")
     print(f"Markdown：{OUTPUT_MD}")
     print(f"信号数量：{len(signal_df)}")
-
-    send_pushplus_message(
-        title="A股隔日T候选卖点信号",
-        content=build_mobile_sell_signal_html(signal_df),
-    )
-
 
 if __name__ == "__main__":
     run_sell_signal_engine()
